@@ -1,0 +1,24 @@
+# Hardened non-root runtime with read-only rootfs verification
+base_image: registry.access.redhat.com/ubi8/ubi:8.10
+image_name: forge-hardened-readonly
+repo_name: /path/to/your-repo
+max_loops: 5
+enable_ubi_crb: true
+python: true
+python_version: "3.11"
+build_cmd: cd /app/repo && pip install .
+packages:
+  - make
+  - gcc
+  - git
+runtime_user:
+  name: forgeuser
+  uid: 10001
+  gid: 10001
+permissions:
+  - path: /app/repo
+    mode: "0755"
+    owner: "10001:10001"
+    recursive: true
+verify_read_only: true
+test_cmd: python -c "import os; print('uid', os.getuid())"

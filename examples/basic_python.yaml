@@ -1,0 +1,16 @@
+# Minimal Python project config (pin base_image to an immutable tag in production)
+base_image: registry.access.redhat.com/ubi8/ubi:8.10
+image_name: forge-basic-python
+repo_name: /path/to/your-python-repo
+max_loops: 5
+enable_ubi_crb: true
+python: true
+python_version: "3.11"
+build_cmd: cd /app/repo && { [ ! -f requirements.txt ] || pip install -r requirements.txt; } && pip install .
+packages:
+  - make
+  - gcc
+  - git
+pip_packages:
+  - numpy
+test_cmd: pytest tests

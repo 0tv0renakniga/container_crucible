@@ -1,0 +1,30 @@
+# Native repo requiring a pre-build generator (e.g. RAM-SCB Config.pl) before make
+base_image: registry.access.redhat.com/ubi8/ubi:8.10
+image_name: forge-staged-native
+repo_name: /path/to/your-native-repo
+max_loops: 5
+enable_ubi_crb: true
+marker_dir: /var/lib/forge/markers
+build_env:
+  prefixes:
+    - /usr/local
+  extra_cppflags:
+    - -O2
+packages:
+  - make
+  - gcc
+  - gcc-c++
+  - gcc-gfortran
+  - perl
+  - git
+  - pkgconf-pkg-config
+submodule_builds:
+  - name: configure-repo
+    cwd: /app/repo
+    skip_if: test -f /app/repo/Makefile.def
+    script: ./Config.pl -install -compiler=gfortran -mpi=openmpi -openmp -gsl -ncdf
+build_cmd: cd /app/repo && make
+executable_builds:
+  - name: smoke-check
+    cwd: /app/repo
+    script: ls -la /app/repo
