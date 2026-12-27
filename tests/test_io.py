@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import sys
 from pathlib import Path
 
+from forge.inspect import prober as prober_mod
 from forge.io import SessionIO
 
 
@@ -115,16 +115,16 @@ class TestSessionIO:
         work = tmp_path / "work"
         log = work / "probe.log"
 
-        forge_path = Path(__file__).resolve().parent.parent / "forge.py"
-        spec = importlib.util.spec_from_file_location("forge_script_io_test", forge_path)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-
-        assert not hasattr(mod, "LOGF")
+        assert not hasattr(prober_mod, "LOGF")
         io = SessionIO(work_dir=work, log_path=log, echo=False)
-        args = argparse.Namespace(max_loops=0, verify=False, keep=False)
-        prober = mod.Prober({"repo_name": str(repo)}, tmp_path / "cfg.yaml", args, work_dir=work, io=io)
+        args = argparse.Namespace(max_loops=0, verify=False, keep=False, mode=None)
+        prober = prober_mod.Prober(
+            {"repo_name": str(repo)},
+            tmp_path / "cfg.yaml",
+            args,
+            work_dir=work,
+            io=io,
+        )
 
         with io:
             prober.write_support_files()

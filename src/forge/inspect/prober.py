@@ -1,41 +1,13 @@
-#!/usr/bin/env python3
-"""
-forge.py - discover the dependencies a git project needs to build on a
-RHEL 8 (UBI 8) image, then emit a reproducible Containerfile.
-
-How it works
-------------
-1. Starts ONE long-lived container from the base image (no image rebuild per loop).
-2. Copies the repo in, runs probe commands + build command, STREAMING output live.
-3. On failure, parses the log, maps the error to a package (static tables first,
-   then `dnf provides` for headers / libs / commands / pkg-config / cmake modules,
-   then pip for Python modules), installs it inside the SAME container, retries.
-4. When the build passes, writes Containerfile + updates config.yaml.
-   Optional --verify does a clean `podman build` + `podman run` of the result.
-
-Works for: autotools, CMake, Meson, plain Makefile, and Python projects
-(pyproject / setup.py / requirements.txt, built in a venv at /opt/venv).
-
-RHEL/UBI repos only (no third-party repos).  UBI 8 does NOT ship gsl-devel,
-hdf5-devel, etc.  We enable the UBI CodeReady Builder repo (extra -devel packages),
-and when a package is still missing we fall back to source recipes (GSL, HDF5 built
-into /usr/local) or your own `source_builds:` entries in config.yaml.
-"""
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import shlex
-import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 import yaml
-
-_SRC = Path(__file__).resolve().parent / "src"
-if str(_SRC) not in sys.path:
-    sys.path.insert(0, str(_SRC))
 
 from forge.config.loader import (
     default_enable_crb,
@@ -44,85 +16,62 @@ from forge.config.loader import (
     load_packages_data,
     load_source_recipes,
 )
-from forge.inspect.detect import (
-    IMPORT_RX,  # noqa: F401
-    PY2_ONLY,
-    SKIP_DIRS,  # noqa: F401
-    detect_project,
-    scan_python,
-)
-from forge.inspect.diagnose import (
-    COMMAND_TO_PKG,  # noqa: F401
-    ERR_LINE,  # noqa: F401
-    LIB_KEYWORDS,  # noqa: F401
-    MACRO_TO_PKG,  # noqa: F401
-    MODULE_TO_PIP,
-    NEVRA,
-    PIP_TOOLS,  # noqa: F401
-    command_action,  # noqa: F401
-    diagnose,
-)
+from forge.inspect.detect import PY2_ONLY, detect_project, scan_python
+from forge.inspect.diagnose import MODULE_TO_PIP, NEVRA, diagnose
 from forge.io import SessionIO
+from forge.write.containerfile import python_setup_script, write_containerfile
+from forge.write.targets import TargetSpec, airflow_target, ci_target
+from forge.write.versioning import pip_install_cmd
 
-# --------------------------------------------------------------------------
-# Constants (loaded from bundled src/forge/data/)
-# --------------------------------------------------------------------------
 _PKG_DATA = load_packages_data()
-DEFAULT_BASE = load_base_images()["default_base"]
+DEFAULT_BASE: str = load_base_images()["default_base"]
 CONTAINERFILE = Path("Containerfile")
 ENV_FILE = Path("forge-env.sh")
 LOG_FILE = Path("forge.log")
-
 BASELINE: list[str] = list(_PKG_DATA["baseline"])
-
-# UBI 8 ships coreutils-single; the full coreutils RPM conflicts with it.
 BLOCKED: set[str] = set(_PKG_DATA["blocked"])
-
-# UBI ships a CodeReady Builder repo (disabled by default) with extra -devel packages.
-ENABLE_CRB = default_enable_crb()
-
-# Sourced by every login shell (/etc/profile.d) -> same env for probing and final image.
-ENV_SCRIPT = load_env_template()
-
-# Built-in source recipes, used only if dnf can't provide the -devel package.
-SOURCE_RECIPES = load_source_recipes()
+ENABLE_CRB: str = default_enable_crb()
+ENV_SCRIPT: str = load_env_template()
+SOURCE_RECIPES: dict[str, dict[str, str]] = load_source_recipes()
 
 
-# --------------------------------------------------------------------------
-# Output / subprocess helpers (delegating to SessionIO; no global LOGF)
-# --------------------------------------------------------------------------
-def say(msg: str, io: SessionIO | None = None) -> None:
-    (io or SessionIO()).say(msg)
+def _resolve_target(mode: str | None) -> TargetSpec | None:
+    if mode == "ci":
+        return ci_target()
+    if mode == "airflow":
+        return airflow_target()
+    return None
 
 
-def stream(cmd: list[str], echo: bool = True, io: SessionIO | None = None) -> tuple[int, str]:
-    """Run cmd, stream its output live, return (rc, full output)."""
-    return (io or SessionIO(echo=echo)).stream(cmd, echo=echo)
-
-
-# --------------------------------------------------------------------------
-# The prober
-# --------------------------------------------------------------------------
 class Prober:
     def __init__(
         self,
-        cfg: dict,
+        cfg: dict[str, Any],
         cfg_path: Path,
         args: argparse.Namespace,
         work_dir: Path | None = None,
         io: SessionIO | None = None,
-    ):
+        target: TargetSpec | None = None,
+    ) -> None:
         self.cfg, self.cfg_path, self.args = cfg, cfg_path, args
-        self.work_dir = Path(work_dir) if work_dir is not None else (
-            io.work_dir if io is not None else Path.cwd()
+        self.work_dir = (
+            Path(work_dir)
+            if work_dir is not None
+            else (io.work_dir if io is not None else Path.cwd())
         )
-        self.io = io if io is not None else SessionIO(
-            work_dir=self.work_dir,
-            log_path=self.work_dir / LOG_FILE.name,
+        self.io = (
+            io
+            if io is not None
+            else SessionIO(
+                work_dir=self.work_dir,
+                log_path=self.work_dir / LOG_FILE.name,
+            )
         )
         self.env_file = self.work_dir / ENV_FILE.name
         self.containerfile = self.work_dir / CONTAINERFILE.name
         self.log_file = self.io.log_path or (self.work_dir / LOG_FILE.name)
+        self.target = target if target is not None else _resolve_target(getattr(args, "mode", None))
+
         self.base = cfg.get("base_image", DEFAULT_BASE)
         self.image = cfg.get("image_name", "rhel8-auto-probe")
         self.repo = cfg["repo_name"]
@@ -143,9 +92,11 @@ class Prober:
         native = proj["label"] not in ("python", "unknown", "meson")
         default_install = ""
         if self.pyscan["files"] and native:
-            default_install = ("cd /app/repo && cmake --install build && ldconfig"
-                               if proj["label"] == "cmake"
-                               else "cd /app/repo && make install && ldconfig")
+            default_install = (
+                "cd /app/repo && cmake --install build && ldconfig"
+                if proj["label"] == "cmake"
+                else "cd /app/repo && make install && ldconfig"
+            )
         self.install_cmd = cfg.get("install_cmd", default_install) or ""
         self.pyver = str(cfg.get("python_version", "3.11"))
 
@@ -154,9 +105,12 @@ class Prober:
         for p in pk:
             if p not in BLOCKED and p not in self.pkgs:
                 self.pkgs.append(p)
-        self.pips: list[str] = list(dict.fromkeys(proj["pips"] + list(cfg.get("pip_packages") or [])))
-        self.sources: list[dict] = list(cfg.get("source_builds") or [])
+        self.pips: list[str] = list(
+            dict.fromkeys(proj["pips"] + list(cfg.get("pip_packages") or []))
+        )
+        self.sources: list[dict[str, str]] = list(cfg.get("source_builds") or [])
         self.tried: set[tuple[str, str]] = set()
+        self.unresolved: list[str] = []
 
     # ---- container plumbing -------------------------------------------------
     def sh(self, script: str, echo: bool = True) -> tuple[int, str]:
@@ -165,8 +119,10 @@ class Prober:
     def env_text(self) -> str:
         extra = "".join(f"export {k}={shlex.quote(str(v))}\n" for k, v in self.user_env.items())
         if self.py_paths():
-            extra = (f"export PYTHONPATH={':'.join(self.py_paths())}${{PYTHONPATH:+:$PYTHONPATH}}\n"
-                     + extra)
+            extra = (
+                f"export PYTHONPATH={':'.join(self.py_paths())}${{PYTHONPATH:+:$PYTHONPATH}}\n"
+                + extra
+            )
         return ENV_SCRIPT + extra
 
     def write_support_files(self) -> None:
@@ -174,45 +130,50 @@ class Prober:
         self.env_file.write_text(self.env_text(), encoding="utf-8")
 
     def script_python(self) -> str:
-        v = self.pyver
-        return (f"set -eux; rm -rf /opt/venv; dnf install -y python{v} python{v}-devel python{v}-pip "
-                f"&& dnf clean all && python{v} -m venv /opt/venv "
-                f"&& /opt/venv/bin/pip install -U pip setuptools wheel")
+        return python_setup_script(self.pyver)
 
     @staticmethod
     def pip_cmd(pkgs: list[str]) -> str:
-        # one at a time and in order: some sdists (spacepy...) need numpy present first
-        return " && ".join(f"pip install {shlex.quote(p)}" for p in pkgs)
+        return pip_install_cmd(pkgs)
 
     def script_build(self) -> str:
         cmds = [*self.probes, self.build_cmd] + ([self.install_cmd] if self.install_cmd else [])
         return "set -eo pipefail\n" + "\n".join(cmds)
 
     def py_paths(self) -> list[str]:
-        """Installed copy first (it contains generated files like Lgm_Wrap.py), then repo dirs.
-        `make install` puts modules under /usr/local, which the venv python does NOT search."""
+        """Installed copy first (contains generated files), then repo dirs."""
         paths: list[str] = []
         if self.python and self.install_cmd:
-            paths += [f"/usr/local/lib/python{self.pyver}/site-packages",
-                      f"/usr/local/lib64/python{self.pyver}/site-packages"]
+            paths += [
+                f"/usr/local/lib/python{self.pyver}/site-packages",
+                f"/usr/local/lib64/python{self.pyver}/site-packages",
+            ]
         return paths + self.pypath
 
     def script_run(self) -> str:
-        cmds = ([*self.probes, self.build_cmd] + ([self.install_cmd] if self.install_cmd else [])
-                + ([self.test_cmd] if self.test_cmd else []))
+        cmds = (
+            [*self.probes, self.build_cmd]
+            + ([self.install_cmd] if self.install_cmd else [])
+            + ([self.test_cmd] if self.test_cmd else [])
+        )
         return "set -eo pipefail\n" + "\n".join(cmds)
 
     def start(self) -> bool:
         self.io.stream(["podman", "rm", "-f", self.cname], echo=False)
         self.io.say(f"Starting probe container from {self.base}")
-        rc, _ = self.io.stream(["podman", "run", "-d", "--name", self.cname, self.base, "sleep", "infinity"])
+        rc, _ = self.io.stream(
+            ["podman", "run", "-d", "--name", self.cname, self.base, "sleep", "infinity"]
+        )
         if rc:
             return False
         self.write_support_files()
         self.io.stream(["podman", "exec", self.cname, "mkdir", "-p", "/app/repo"], echo=False)
         self.io.say("Copying repository into the container")
         self.io.stream(["podman", "cp", f"{self.repo}/.", f"{self.cname}:/app/repo"], echo=False)
-        self.io.stream(["podman", "cp", str(self.env_file), f"{self.cname}:/etc/profile.d/forge.sh"], echo=False)
+        self.io.stream(
+            ["podman", "cp", str(self.env_file), f"{self.cname}:/etc/profile.d/forge.sh"],
+            echo=False,
+        )
         if self.enable_crb:
             self.sh(ENABLE_CRB, echo=False)
 
@@ -241,12 +202,16 @@ class Prober:
     # ---- fixes --------------------------------------------------------------
     def resolve(self, pattern: str) -> str | None:
         _, out = self.sh(f"dnf -q provides {shlex.quote(pattern)}", echo=False)
-        names = list(dict.fromkeys(m.group("n") for l in out.splitlines()
-                                   if (m := NEVRA.match(l))))
-        pref = [n for n in names if n.endswith("-devel")
-                and not re.search(r"mpich|openmpi|static|doc", n)]
+        names = list(
+            dict.fromkeys(m.group("n") for line in out.splitlines() if (m := NEVRA.match(line)))
+        )
+        pref = [
+            n
+            for n in names
+            if n.endswith("-devel") and not re.search(r"mpich|openmpi|static|doc", n)
+        ]
         pool = pref or names
-        return sorted(pool, key=len)[0] if pool else None
+        return min(pool, key=len) if pool else None
 
     def add_dnf(self, name: str) -> bool:
         if name in BLOCKED or name in self.pkgs:
@@ -279,27 +244,38 @@ class Prober:
     def python_prepare(self) -> None:
         """Install third-party modules found by the static import scan."""
         sc = self.pyscan
-        self.io.say(f"Python scan: {sc['files']} files, candidate third-party imports: "
-                    f"{', '.join(sc['third_party']) or 'none'}")
+        self.io.say(
+            f"Python scan: {sc['files']} files, candidate third-party imports: "
+            f"{', '.join(sc['third_party']) or 'none'}"
+        )
         if sc["py2_files"]:
-            print(f"!! {sc['py2_files']} file(s) don't parse as Python 3 (Python 2 code?)",
-                  file=sys.stderr)
+            print(
+                f"!! {sc['py2_files']} file(s) don't parse as Python 3 (Python 2 code?)",
+                file=sys.stderr,
+            )
         if not sc["third_party"]:
             return
-        code = ("import importlib.util, sys\n"
-                "for m in sys.argv[1:]:\n"
-                "    try:\n"
-                "        ok = importlib.util.find_spec(m) is not None\n"
-                "    except Exception:\n"
-                "        ok = False\n"
-                "    if not ok: print('MISSING', m)\n")
-        _, out = self.sh("python -c " + shlex.quote(code) + " "
-                         + " ".join(map(shlex.quote, sc["third_party"])), echo=False)
-        missing = [l.split()[1] for l in out.splitlines() if l.startswith("MISSING ")]
-        self.unresolved: list[str] = []
+        code = (
+            "import importlib.util, sys\n"
+            "for m in sys.argv[1:]:\n"
+            "    try:\n"
+            "        ok = importlib.util.find_spec(m) is not None\n"
+            "    except Exception:\n"
+            "        ok = False\n"
+            "    if not ok: print('MISSING', m)\n"
+        )
+        _, out = self.sh(
+            "python -c " + shlex.quote(code) + " " + " ".join(map(shlex.quote, sc["third_party"])),
+            echo=False,
+        )
+        missing = [line.split()[1] for line in out.splitlines() if line.startswith("MISSING ")]
+        self.unresolved = []
         for m in missing:
             if m in PY2_ONLY:
-                print(f"!! '{m}' is a Python 2 stdlib module (code needs porting)", file=sys.stderr)
+                print(
+                    f"!! '{m}' is a Python 2 stdlib module (code needs porting)",
+                    file=sys.stderr,
+                )
                 self.unresolved.append(m)
                 continue
             name = MODULE_TO_PIP.get(m, m)
@@ -314,8 +290,11 @@ class Prober:
             if not self.add_pip(name):
                 self.unresolved.append(m)
         if self.unresolved:
-            print("!! could not resolve modules (local-only, py2-only or wrong PyPI name?): "
-                  + ", ".join(self.unresolved), file=sys.stderr)
+            print(
+                "!! could not resolve modules (local-only, py2-only or wrong PyPI name?): "
+                + ", ".join(self.unresolved),
+                file=sys.stderr,
+            )
 
     def apply(self, kind: str, arg: str) -> bool:
         if kind == "dnf":
@@ -354,38 +333,31 @@ class Prober:
         c["install_cmd"] = self.install_cmd
         if self.sources:
             c["source_builds"] = self.sources
-        self.cfg_path.write_text(yaml.safe_dump(c, sort_keys=False, width=1000))
+        self.cfg_path.write_text(
+            yaml.safe_dump(c, sort_keys=False, width=1000),
+            encoding="utf-8",
+        )
 
     def write_containerfile(self) -> None:
-        def run(script: str) -> str:
-            return "RUN " + json.dumps(["/bin/bash", "-lc", script])
-        L = [f"FROM {self.base}", "WORKDIR /app", "",
-             "ENV LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64", "ENV MPLBACKEND=Agg"]
-        if self.python:
-            L += ["ENV VIRTUAL_ENV=/opt/venv", "ENV PATH=/opt/venv/bin:/usr/local/bin:$PATH"]
-        if self.py_paths():
-            L.append(f"ENV PYTHONPATH={':'.join(self.py_paths())}")
-        L += [
-              "COPY forge-env.sh /etc/profile.d/forge.sh"]
-        if self.enable_crb:
-            L.append(run(ENABLE_CRB))
-        L.append(run(f"dnf install -y {' '.join(self.pkgs)} && dnf clean all"))
-        if self.python:
-            L.append(run(self.script_python()))
-            if self.pips:
-                L.append(run(self.pip_cmd(self.pips)))
-        for s in self.sources:
-            L.append(run(s["script"]))
-        # The build + install are baked into the image, so `podman run -it IMAGE` gives
-        # a shell with everything already built.  A failing build fails `podman build`.
-        L += ["", f"COPY {self.repo} /app/repo", run(self.script_build())]
-        if self.test_cmd:
-            L.append("CMD " + json.dumps(["/bin/bash", "-lc", self.test_cmd]))
-        else:
-            L.append('CMD ["/bin/bash", "-l"]')
-        L.append("")
-        self.containerfile.parent.mkdir(parents=True, exist_ok=True)
-        self.containerfile.write_text("\n".join(L), encoding="utf-8")
+        write_containerfile(
+            self.containerfile,
+            base_image=self.base,
+            repo=self.repo,
+            packages=self.pkgs,
+            build_cmd=self.build_cmd,
+            probes=self.probes,
+            install_cmd=self.install_cmd,
+            test_cmd=self.test_cmd,
+            python=self.python,
+            python_version=self.pyver,
+            pip_packages=self.pips,
+            python_path=self.py_paths(),
+            source_builds=self.sources,
+            enable_crb=self.enable_crb,
+            enable_crb_script=ENABLE_CRB,
+            target=self.target,
+            env_file_name=self.env_file.name,
+        )
         self.io.say(f"Wrote {self.containerfile}")
 
     # ---- main loop ----------------------------------------------------------
@@ -421,10 +393,13 @@ class Prober:
 
         self.save_config()
         if not ok:
-            print(f"\nFAILED. Full log: {self.log_file}\nInspect the container with:\n"
-                  f"  podman exec -it {self.cname} bash -l\n"
-                  f"Add anything you find to config.yaml (packages / pip_packages / env / "
-                  f"source_builds / build_cmd) and re-run.", file=sys.stderr)
+            print(
+                f"\nFAILED. Full log: {self.log_file}\nInspect the container with:\n"
+                f"  podman exec -it {self.cname} bash -l\n"
+                "Add anything you find to config.yaml (packages / pip_packages / env / "
+                "source_builds / build_cmd) and re-run.",
+                file=sys.stderr,
+            )
             return 1
 
         self.write_containerfile()
@@ -437,40 +412,8 @@ class Prober:
             if self.io.stream(["podman", "run", "--rm", self.image])[0]:
                 return 1
         else:
-            print(f"\nSUCCESS. The build is baked into the image. Tinker with:\n"
-                  f"  podman build -t {self.image} . && podman run --rm -it {self.image}")
+            print(
+                f"\nSUCCESS. The build is baked into the image. Tinker with:\n"
+                f"  podman build -t {self.image} . && podman run --rm -it {self.image}"
+            )
         return 0
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    ap.add_argument("-c", "--config", default="config.yaml")
-    ap.add_argument("-n", "--max-loops", type=int, default=0, help="override max_loops")
-    ap.add_argument("--verify", action="store_true", help="clean podman build+run at the end")
-    ap.add_argument("--keep", action="store_true", help="keep probe container after success")
-    args = ap.parse_args()
-
-    if not shutil.which("podman"):
-        print("podman not found in PATH", file=sys.stderr)
-        return 1
-    cfg_path = Path(args.config)
-    if not cfg_path.exists():
-        print(f"Missing {cfg_path}", file=sys.stderr)
-        return 1
-    cfg = yaml.safe_load(cfg_path.read_text()) or {}
-    if not cfg.get("repo_name") or not Path(cfg["repo_name"]).is_dir():
-        print(f"repo_name directory not found: {cfg.get('repo_name')}", file=sys.stderr)
-        return 1
-
-    work_dir = Path.cwd()
-    with SessionIO(work_dir=work_dir, log_path=LOG_FILE) as io:
-        try:
-            return Prober(cfg, cfg_path, args, work_dir=work_dir, io=io).run()
-        except KeyboardInterrupt:
-            print("\nInterrupted. Probe container left running for inspection.", file=sys.stderr)
-            return 130
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-
