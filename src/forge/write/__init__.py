@@ -1,5 +1,17 @@
 from __future__ import annotations
 
+from forge.write.compat_gate import (
+    CompatGateReport,
+    GateDecision,
+    VulnerabilityFinding,
+    Waiver,
+    evaluate_compat_gate,
+    load_findings_file,
+    load_waivers_file,
+    parse_findings,
+    parse_waivers,
+    write_compat_report,
+)
 from forge.write.containerfile import (
     python_setup_script,
     render_containerfile,
@@ -23,19 +35,29 @@ from forge.write.versioning import (
 
 __all__ = [
     "NUMPY_COMPAT_PIN",
+    "CompatGateReport",
+    "GateDecision",
     "HardeningOptions",
     "TargetSpec",
+    "VulnerabilityFinding",
+    "Waiver",
     "airflow_target",
     "apply_numpy_compat_pin",
     "cache_cleanup_suffix",
     "ci_target",
+    "evaluate_compat_gate",
     "format_constraints_file",
+    "load_findings_file",
+    "load_waivers_file",
     "merge_constraints",
     "normalize_constraints",
+    "parse_findings",
+    "parse_waivers",
     "pip_install_cmd",
     "python_setup_script",
     "render_containerfile",
     "runtime_guidance",
     "user_directives",
+    "write_compat_report",
     "write_containerfile",
 ]
