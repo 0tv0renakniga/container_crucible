@@ -279,7 +279,11 @@ class Prober:
                 self.unresolved.append(m)
                 continue
             name = MODULE_TO_PIP.get(m, m)
+            if name in self.pips:
+                self.io.say(f"Python module '{m}' already satisfied by pip '{name}'")
+                continue
             self.io.say(f"Python module '{m}' -> pip '{name}'")
+            self.last_out = ""
             if self.add_pip(name):
                 continue
             for kind, arg in diagnose(self.last_out, self.pyver):
@@ -287,7 +291,7 @@ class Prober:
                     self.tried.add((kind, arg))
                     self.io.say(f"Fix -> {kind}: {arg}")
                     self.apply(kind, arg)
-            if not self.add_pip(name):
+            if name not in self.pips and not self.add_pip(name):
                 self.unresolved.append(m)
         if self.unresolved:
             print(

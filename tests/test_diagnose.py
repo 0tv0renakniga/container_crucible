@@ -215,3 +215,38 @@ class TestDiagnose:
     def test_4000_line_blob_cap(self) -> None:
         log = "\n".join(["ModuleNotFoundError: No module named 'ancient'", *["ok"] * 4000])
         assert diagnose(log) == []
+
+    def test_stress_repo_error_patterns(self) -> None:
+        # Representative errors from IRBEM, RAM-SCB, netcdf4-python, spacepy, cmake_example.
+        log = (
+            "make: gfortran: command not found\n"
+            "fatal error: netcdf.h: No such file or directory\n"
+            "CMake Error at CMakeLists.txt:14 (find_package):\n"
+            '  Could not find a package configuration file provided by "pybind11"\n'
+            "ModuleNotFoundError: No module named 'Cython'\n"
+            "ModuleNotFoundError: No module named 'skbuild'\n"
+        )
+        acts = diagnose(log)
+        assert ("dnf", "gcc-gfortran") in acts
+        assert ("provides", "*/netcdf.h") in acts
+        assert ("provides", "cmake(pybind11)") in acts
+        assert ("pip", "cython") in acts
+        assert ("pip", "scikit-build") in acts
+
+    def test_slice4_live_probe_failure_patterns(self) -> None:
+        # Real failure lines captured in /tmp/forge-matrix logs.
+        cuda_log = (
+            "CMake Error at /usr/share/cmake/Modules/CMakeDetermineCUDACompiler.cmake:180 (message):\n"
+            "  Failed to find nvcc.\n"
+            "  Compiler requires the CUDA toolkit.\n"
+        )
+        assert ("provides", "*/bin/nvcc") in diagnose(cuda_log)
+        # Ensure multi-word prose is not misclassified as a binary name.
+        assert diagnose("Failed to find a valid configuration.") == []
+
+        netcdf_log = 'ValueError: Did not find netCDF version 4 headers.\n'
+        assert ("dnf", "netcdf-devel") in diagnose(netcdf_log)
+
+        # Parallel Fortran module race (SHIELDS-PTM) has no package fix.
+        mod_race = "Fatal Error: Can't open module file 'global.mod' for reading at (1): No such file or directory\n"
+        assert diagnose(mod_race) == []

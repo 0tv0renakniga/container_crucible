@@ -97,6 +97,17 @@ class TestDetectProject:
         assert info["label"] == "make"
         assert 'make -j"$(nproc)"' in info["build"]
 
+    def test_makefile_and_setup_py_coexistence_prefers_make_with_python_flag(
+        self, tmp_path: Path
+    ) -> None:
+        # Regression fixture for SHIELDS-PTM (Makefile builds Fortran `ptm` + Python `setup.py`).
+        _touch(tmp_path / "Makefile", "all: ptm python\n")
+        _touch(tmp_path / "setup.py", "from setuptools import setup\n")
+        info = detect_project(tmp_path)
+        assert info["label"] == "make"
+        assert info["python"] is True
+        assert 'make -j"$(nproc)"' in info["build"]
+
 
 class TestScanPython:
     def test_empty_repo(self, tmp_path: Path) -> None:
@@ -183,3 +194,14 @@ class TestScanPython:
         result = scan_python(tmp_path)
         assert result["files"] == 1
         assert result["third_party"] == ["json"]
+
+    def test_scans_singular_test_dir_and_flags_md5_py2_only(self, tmp_path: Path) -> None:
+        # Regression fixture for netcdf4-python (`test/` dir), LANLGeoMag (`md5`), spacepy (`__main__`).
+        _touch(tmp_path / "src" / "netCDF4" / "__init__.py", "import numpy\nimport __main__\n")
+        _touch(tmp_path / "test" / "run_all.py", "import netCDF4\nimport cftime\n")
+        _touch(tmp_path / "legacy_hash.py", "import md5\n")
+        result = scan_python(tmp_path)
+        assert result["files"] == 3
+        assert result["python_path"] == ["/app/repo/src"]
+        assert result["third_party"] == ["cftime", "md5", "numpy"]
+        assert "md5" in PY2_ONLY

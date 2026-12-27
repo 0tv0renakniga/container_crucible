@@ -134,3 +134,42 @@ class TestSessionIO:
         assert (work / "Containerfile").is_file()
         assert log.is_file()
         assert "Wrote " in log.read_text(encoding="utf-8")
+
+    def test_python_prepare_does_not_mark_aliased_installed_pip_unresolved(
+        self, tmp_path: Path
+    ) -> None:
+        # Regression: pylab/mpl_toolkits/pkg_resources map to matplotlib/setuptools.
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "app.py").write_text(
+            "import matplotlib\nimport pylab\nimport mpl_toolkits\n",
+            encoding="utf-8",
+        )
+        work = tmp_path / "work"
+        io = SessionIO(work_dir=work, log_path=work / "probe.log", echo=False)
+        args = argparse.Namespace(max_loops=1, verify=False, keep=False, mode=None)
+        prober = prober_mod.Prober(
+            {"repo_name": str(repo)},
+            tmp_path / "cfg.yaml",
+            args,
+            work_dir=work,
+            io=io,
+        )
+        calls: list[str] = []
+
+        def fake_sh(script: str, echo: bool = True) -> tuple[int, str]:
+            calls.append(script)
+            if "importlib.util.find_spec" in script:
+                return 0, "MISSING matplotlib\nMISSING pylab\nMISSING mpl_toolkits\n"
+            return 0, "Successfully installed matplotlib"
+
+        prober.sh = fake_sh  # type: ignore[method-assign]
+        with io:
+            prober.python_prepare()
+
+        assert prober.unresolved == []
+        assert prober.pips == ["matplotlib"]
+        assert sum(1 for c in calls if c == "pip install matplotlib") == 1
+        assert "already satisfied by pip 'matplotlib'" in (work / "probe.log").read_text(
+            encoding="utf-8"
+        )

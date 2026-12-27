@@ -86,6 +86,8 @@ def diagnose(text: str, pyver: str = "3.11") -> list[tuple[str, str]]:
         add(*command_action(m.group(1)))
     for m in re.finditer(r"Unknown compiler\(s\): \[?['\"]?(\w+)", blob):
         add(*command_action(m.group(1)))
+    for m in re.finditer(r"Failed to find ([\w.+/-]+)\.", blob):
+        add(*command_action(m.group(1)))
     if re.search(r"unable to find a build program corresponding to \"?Ninja", blob, re.IGNORECASE):
         add("pip", "ninja")
 

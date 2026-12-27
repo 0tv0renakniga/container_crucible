@@ -33,12 +33,12 @@ def detect_project(repo: Path) -> dict:
     elif has("meson.build"):
         info.update(label="meson", pips=["meson", "ninja"], python=True,
                     build="cd /app/repo && meson setup build && ninja -C build")
+    elif has("Makefile", "makefile", "GNUmakefile"):
+        info.update(label="make", build=f"cd /app/repo && make -j{nproc}")
     elif python:
         info.update(label="python",
                     build=("cd /app/repo && { [ ! -f requirements.txt ] || "
                            "pip install -r requirements.txt; } && pip install ."))
-    elif has("Makefile", "makefile", "GNUmakefile"):
-        info.update(label="make", build=f"cd /app/repo && make -j{nproc}")
     return info
 
 
@@ -50,7 +50,7 @@ SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "build", "dist", "__pycache_
 # Python-2 stdlib modules: NOT pip packages, so never try to pip install them.
 PY2_ONLY = {"urllib2", "urlparse", "ConfigParser", "Tkinter", "cPickle", "StringIO",
             "cStringIO", "Queue", "httplib", "commands", "__builtin__", "SocketServer",
-            "HTMLParser", "tkMessageBox", "copy_reg", "xmlrpclib", "Cookie"}
+            "HTMLParser", "tkMessageBox", "copy_reg", "xmlrpclib", "Cookie", "md5"}
 IMPORT_RX = re.compile(
     r"^\s*(?:from\s+([A-Za-z_][\w.]*)\s+import\s|import\s+([A-Za-z_][\w.,\t ]*))", re.MULTILINE)
 
@@ -114,6 +114,7 @@ def scan_python(repo: Path, max_files: int = 5000) -> dict:
                             if tok:
                                 imports.add(tok)
     imports.discard("__future__")
+    imports.discard("__main__")
     third = sorted(i for i in imports if i and i not in local)
     pypath = sorted({os.path.normpath(os.path.join("/app/repo", par))
                      for name, par in pkg_parent.items() if name in imports})
