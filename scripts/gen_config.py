@@ -45,7 +45,7 @@ def build_starter_config(
     cfg: dict[str, Any] = {
         "base_image": default_base,
         "image_name": image_name or _slug_image_name(repo_path.name),
-        "repo_name": str(repo),
+        "repo_name": str(repo_path),
         "max_loops": max_loops,
         "enable_ubi_crb": True,
         "build_cmd": proj["build"],

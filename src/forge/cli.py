@@ -54,7 +54,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("podman not found in PATH", file=sys.stderr)
         return 1
 
-    cfg_path = Path(args.config)
+    cfg_path = Path(args.config).resolve()
     if not cfg_path.exists():
         print(f"Missing {cfg_path}", file=sys.stderr)
         return 1
@@ -65,11 +65,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 1
 
-    validation = validate_config(cfg)
+    validation = validate_config(cfg, base_dir=cfg_path.parent)
     if not validation.ok:
         for err in validation.errors:
             print(err, file=sys.stderr)
         return 1
+
+    repo_name = Path(cfg["repo_name"])
+    if not repo_name.is_absolute():
+        cfg = {**cfg, "repo_name": str((cfg_path.parent / repo_name).resolve())}
 
     work_dir = Path.cwd()
     with SessionIO(work_dir=work_dir, log_path=LOG_FILE) as io:

@@ -61,7 +61,7 @@ class TestGenAndCheckScripts:
         json_cfg = tmp_path / "cfg.json"
         assert gen_mod.main(["--repo", str(repo), "--output", str(json_cfg)]) == 0
         parsed = json.loads(json_cfg.read_text(encoding="utf-8"))
-        assert parsed["repo_name"] == str(repo)
+        assert parsed["repo_name"] == str(repo.resolve())
         assert chk_mod.main([str(json_cfg), "--format", "json"]) == 0
 
     def test_gen_config_rejects_missing_repo_and_data_dir(self, tmp_path: Path) -> None:

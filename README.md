@@ -46,10 +46,34 @@ When `--mode` is omitted, `forge` defaults to baseline rendering (no target prof
 
 ### Repository Scripts
 
+- `scripts/gen_config.py` — generates starter YAML/JSON configs using `detect_project` and `detect_test_signals`, with `--with-hardening` and `Config.pl` / `Makefile` hints.
+- `scripts/check_config.py` — single-config preflight check covering schema validation, test/CI signals, and optional `VenvInstallPlan` checks.
+- `scripts/collect_matrix.py` — auto-discovers `.git` subdirectories under `--repo-root` and exports static Markdown/JSON inventory matrices (optional `--with-podman`).
 - `scripts/consolidate_images.py` — builds markdown or JSON consolidation reports from local Podman images and `Containerfile` paths/globs, with optional fixture input and a `src/forge/data/` output guard.
 - `scripts/check_fleet.py` — validates one or more forge config files or directories and reports optional multi-project venv plans, with `--skip-repo-check` and text/JSON output.
+- `scripts/run_fleet.py` — orchestrates the 4-stage fleet workflow (matrix -> isolated staging -> preflight -> bounded sequential/parallel `forge` runs) and writes a TSV/JSON summary.
 
-Current unit-test coverage lives in `tests/` (160 tests): `test_detect.py`, `test_diagnose.py`, `test_config_validator.py`, `test_io.py`, `test_write.py`, `test_collect_matrix.py`, `test_multi_project_venv.py`, `test_ci_runner.py`, `test_consolidate.py`, `test_compat_gate.py`, `test_parity_a.py`, `test_build_stages.py`, and `test_maturity_scripts.py`.
+## Batch / Fleet Run
+
+`forge` itself does not have a `--batch` or `--all` flag — each invocation probes one repository inside an isolated `work_dir` (never run inside the target repository). To process a directory of cloned repos (e.g. `~/new_repo_clones`), use `scripts/run_fleet.py`:
+
+```bash
+# Dry-run: export matrix, stage per-repo configs, and run preflight validation
+uv run python scripts/run_fleet.py \
+  --repo-root ~/new_repo_clones \
+  --work-root /tmp/forge-fleet \
+  --dry-run
+
+# Live run (sequential default; use --jobs cautiously to bound Podman/disk usage)
+uv run python scripts/run_fleet.py \
+  --repo-root ~/new_repo_clones \
+  --work-root /tmp/forge-fleet \
+  --max-loops 3 --jobs 1 --verify
+```
+
+Running ~80 repositories can consume substantial disk and Podman container/image storage (especially with `--keep` or `--verify`); prefer `--dry-run` first and keep `--jobs` low.
+
+Current unit-test coverage lives in `tests/` (170 tests): `test_detect.py`, `test_diagnose.py`, `test_config_validator.py`, `test_io.py`, `test_write.py`, `test_collect_matrix.py`, `test_multi_project_venv.py`, `test_ci_runner.py`, `test_consolidate.py`, `test_compat_gate.py`, `test_parity_a.py`, `test_build_stages.py`, `test_maturity_scripts.py`, `test_onboarding_scripts.py`, and `test_fleet_runner.py`.
 
 ### Library APIs (Post-Slice 8)
 
