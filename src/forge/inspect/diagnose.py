@@ -3,82 +3,27 @@ from __future__ import annotations
 import os
 import re
 
+from forge.config.loader import load_packages_data
+
+_PKG_DATA = load_packages_data()
+
 # Executable -> RPM
-COMMAND_TO_PKG = {
-    "g++": "gcc-c++", "c++": "gcc-c++", "gcc": "gcc", "cc": "gcc",
-    "gfortran": "gcc-gfortran", "f77": "gcc-gfortran", "f95": "gcc-gfortran",
-    "make": "make", "gmake": "make", "cmake": "cmake",
-    "autoreconf": "autoconf", "autoconf": "autoconf", "autoheader": "autoconf",
-    "aclocal": "automake", "automake": "automake",
-    "libtoolize": "libtool", "libtool": "libtool",
-    "cmp": "diffutils", "diff": "diffutils", "diff3": "diffutils",
-    "file": "file", "patch": "patch", "git": "git", "which": "which",
-    "pkg-config": "pkgconf-pkg-config", "pkgconf": "pkgconf-pkg-config",
-    "m4": "m4", "bison": "bison", "yacc": "bison", "flex": "flex", "lex": "flex",
-    "perl": "perl", "swig": "swig", "gperf": "gperf", "xz": "xz", "bzip2": "bzip2",
-    "unzip": "unzip", "zip": "zip", "rsync": "rsync", "wget": "wget",
-    "makeinfo": "texinfo", "texi2any": "texinfo", "help2man": "help2man",
-    "msgfmt": "gettext", "xgettext": "gettext", "autopoint": "gettext-devel",
-    "doxygen": "doxygen", "ar": "binutils", "ld": "binutils", "nm": "binutils",
-    "ranlib": "binutils", "strip": "binutils", "mpicc": "openmpi-devel",
-    "mpicxx": "openmpi-devel", "mpirun": "openmpi", "mpif90": "openmpi-devel",
-    "cargo": "cargo", "rustc": "rust",
-}
+COMMAND_TO_PKG: dict[str, str] = dict(_PKG_DATA["command_to_pkg"])
 # Tools better installed with pip than dnf
-PIP_TOOLS = {"ninja", "meson", "cython", "maturin", "scikit-build", "pytest", "tox",
-             "poetry", "flit", "pybind11", "nox"}
+PIP_TOOLS: set[str] = set(_PKG_DATA["pip_tools"])
 
 # Autoconf macro prefix -> RPM
-MACRO_TO_PKG = [
-    (r"^(AC_PROG_LIBTOOL|LT_INIT|AC_LIBTOOL.*|LT_.*)$", "libtool"),
-    (r"^PKG_.*$", "pkgconf-pkg-config"),
-    (r"^AX_.*$", "autoconf-archive"),
-    (r"^(AM_GNU_GETTEXT.*|AM_ICONV|AM_NLS)$", "gettext-devel"),
-    (r"^AM_PATH_PYTHON$", "automake"),
+MACRO_TO_PKG: list[tuple[str, str]] = [
+    (pat, pkg) for pat, pkg in _PKG_DATA["macro_to_pkg"]
 ]
 
 # Keyword found on an error line -> -devel RPM
-LIB_KEYWORDS = [
-    (r"\bgsl\b|gslcblas|\bcblas\b", "gsl-devel"),
-    (r"hdf5", "hdf5-devel"),
-    (r"netcdf", "netcdf-devel"),
-    (r"fftw", "fftw-devel"),
-    (r"lapack", "lapack-devel"),
-    (r"openblas", "openblas-devel"),
-    (r"\bblas\b", "blas-devel"),
-    (r"gfortran|fortran compiler|no fortran", "gcc-gfortran"),
-    (r"\bzlib\b|zlib\.h", "zlib-devel"),
-    (r"openssl|libssl|libcrypto", "openssl-devel"),
-    (r"libcurl|curl/curl\.h", "libcurl-devel"),
-    (r"\bboost\b", "boost-devel"),
-    (r"\beigen3?\b", "eigen3-devel"),
-    (r"\bmpi\b|mpi\.h|openmpi", "openmpi-devel"),
-    (r"cfitsio|fitsio\.h", "cfitsio-devel"),
-    (r"\bgmp\b|gmp\.h", "gmp-devel"),
-    (r"\bmpfr\b", "mpfr-devel"),
-    (r"libxml2", "libxml2-devel"),
-    (r"readline", "readline-devel"),
-    (r"sqlite", "sqlite-devel"),
-    (r"libpng|png\.h", "libpng-devel"),
-    (r"libjpeg|jpeglib", "libjpeg-turbo-devel"),
-    (r"freetype", "freetype-devel"),
-    (r"yaml-cpp", "yaml-cpp-devel"),
-    (r"\bncurses\b|curses\.h", "ncurses-devel"),
-    (r"libffi", "libffi-devel"),
-    (r"bzlib|libbz2|\bbzip2\b", "bzip2-devel"),
-    (r"liblzma|lzma\.h", "xz-devel"),
-    (r"\bglib-?2?\b", "glib2-devel"),
+LIB_KEYWORDS: list[tuple[str, str]] = [
+    (pat, pkg) for pat, pkg in _PKG_DATA["lib_keywords"]
 ]
 
 # python import name -> pip name
-MODULE_TO_PIP = {
-    "yaml": "pyyaml", "cv2": "opencv-python-headless", "PIL": "pillow",
-    "sklearn": "scikit-learn", "skimage": "scikit-image", "Bio": "biopython",
-    "dateutil": "python-dateutil", "bs4": "beautifulsoup4", "attr": "attrs",
-    "serial": "pyserial", "OpenSSL": "pyopenssl", "git": "gitpython",
-    "mpl_toolkits": "matplotlib", "pkg_resources": "setuptools",
-    "skbuild": "scikit-build", "pylab": "matplotlib", "usb": "pyusb", "magic": "python-magic", "Cython": "cython", "tomli_w": "tomli-w",
-}
+MODULE_TO_PIP: dict[str, str] = dict(_PKG_DATA["module_to_pip"])
 
 NEVRA = re.compile(
     r"^(?P<n>\S+?)-(?:\d+:)?\d[^\s]*?\.(?:x86_64|aarch64|noarch|i686|ppc64le|s390x)\s+:")

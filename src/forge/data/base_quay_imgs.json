@@ -1,0 +1,10 @@
+{
+  "default_base": "registry.access.redhat.com/ubi8/ubi:latest",
+  "images": [
+    {
+      "name": "ubi8",
+      "image": "registry.access.redhat.com/ubi8/ubi:latest",
+      "enable_crb": "sed -i '/^\\[ubi-8-codeready-builder\\]/,/^\\[/ s/^enabled *= *0/enabled = 1/' /etc/yum.repos.d/ubi.repo || true"
+    }
+  ]
+}
