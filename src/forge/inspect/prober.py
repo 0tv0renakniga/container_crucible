@@ -18,6 +18,12 @@ from forge.config.loader import (
 )
 from forge.inspect.detect import PY2_ONLY, detect_project, scan_python
 from forge.inspect.diagnose import MODULE_TO_PIP, NEVRA, diagnose
+from forge.inspect.venv_plan import (
+    LocalPythonProject,
+    VenvInstallPlan,
+    build_venv_install_plan,
+    safe_python_paths,
+)
 from forge.io import SessionIO
 from forge.write.containerfile import python_setup_script, write_containerfile
 from forge.write.targets import TargetSpec, airflow_target, ci_target
@@ -87,7 +93,13 @@ class Prober:
         self.build_cmd = cfg.get("build_cmd") or proj["build"]
         self.pyscan = scan_python(Path(self.repo))
         self.python = bool(cfg.get("python", proj["python"] or self.pyscan["files"] > 0))
+        self._explicit_python_path = bool(cfg.get("python_path"))
         self.pypath = list(cfg.get("python_path") or self.pyscan["python_path"])
+        self._editable = bool(cfg.get("editable", False))
+        self._no_build_isolation = bool(cfg.get("no_build_isolation", False))
+        self._uses_pip_install = proj["label"] == "python" or (
+            "pip install" in self.build_cmd
+        )
         self.last_out = ""
         native = proj["label"] not in ("python", "unknown", "meson")
         default_install = ""
@@ -111,6 +123,15 @@ class Prober:
         self.sources: list[dict[str, str]] = list(cfg.get("source_builds") or [])
         self.tried: set[tuple[str, str]] = set()
         self.unresolved: list[str] = []
+        raw_extras = cfg.get("extra_python_projects") or ()
+        self.venv_plan: VenvInstallPlan | None = None
+        if raw_extras:
+            extra_projects = [LocalPythonProject.from_mapping(item) for item in raw_extras]
+            self.venv_plan = build_venv_install_plan(
+                extra_projects,
+                constraints=list(cfg.get("pip_constraints") or ()),
+                preinstalled_packages=self.pips,
+            )
 
     # ---- container plumbing -------------------------------------------------
     def sh(self, script: str, echo: bool = True) -> tuple[int, str]:
@@ -137,23 +158,32 @@ class Prober:
         return pip_install_cmd(pkgs)
 
     def script_build(self) -> str:
-        cmds = [*self.probes, self.build_cmd] + ([self.install_cmd] if self.install_cmd else [])
-        return "set -eo pipefail\n" + "\n".join(cmds)
-
-    def py_paths(self) -> list[str]:
-        """Installed copy first (contains generated files), then repo dirs."""
-        paths: list[str] = []
-        if self.python and self.install_cmd:
-            paths += [
-                f"/usr/local/lib/python{self.pyver}/site-packages",
-                f"/usr/local/lib64/python{self.pyver}/site-packages",
-            ]
-        return paths + self.pypath
-
-    def script_run(self) -> str:
+        extra_cmds = list(self.venv_plan.commands) if self.venv_plan else []
         cmds = (
             [*self.probes, self.build_cmd]
             + ([self.install_cmd] if self.install_cmd else [])
+            + extra_cmds
+        )
+        return "set -eo pipefail\n" + "\n".join(cmds)
+
+    def py_paths(self) -> list[str]:
+        """Installed copy first; omit repo dirs when pip/editable owns imports."""
+        return safe_python_paths(
+            python=self.python,
+            python_version=self.pyver,
+            install_cmd=self.install_cmd,
+            repo_python_paths=self.pypath,
+            pip_installed=self._uses_pip_install,
+            editable=self._editable,
+            explicit_python_path=self._explicit_python_path,
+        )
+
+    def script_run(self) -> str:
+        extra_cmds = list(self.venv_plan.commands) if self.venv_plan else []
+        cmds = (
+            [*self.probes, self.build_cmd]
+            + ([self.install_cmd] if self.install_cmd else [])
+            + extra_cmds
             + ([self.test_cmd] if self.test_cmd else [])
         )
         return "set -eo pipefail\n" + "\n".join(cmds)
@@ -368,6 +398,17 @@ class Prober:
     def run(self) -> int:
         self.io.say(f"Detected project type: {self.project['label']}")
         self.io.say(f"Build command: {self.build_cmd}")
+        if self.venv_plan is not None:
+            for warn in self.venv_plan.warnings:
+                self.io.say(f"WARN (venv plan): {warn}")
+            for conflict in self.venv_plan.conflicts:
+                self.io.say(f"{conflict.severity.upper()} ({conflict.package}): {conflict.reason}")
+            if not self.venv_plan.ok:
+                print(
+                    "Multi-project venv plan has conflicting constraints; aborting.",
+                    file=sys.stderr,
+                )
+                return 1
         if not self.start():
             print("Could not start container (is podman working?)", file=sys.stderr)
             return 1
