@@ -25,8 +25,15 @@ _KNOWN_KEYS = frozenset(
         "python_path",
         "source_builds",
         "env",
+        "extra_python_projects",
+        "pip_constraints",
+        "editable",
+        "no_build_isolation",
+        "run_regression_tests",
+        "ci_runner",
     }
 )
+_VALID_CI_RUNNERS = frozenset({"auto", "gitlab-runner", "gitlab-ci-local"})
 _PYVER_RX = re.compile(r"^\d+\.\d+$")
 
 
@@ -111,7 +118,7 @@ def validate_config(
             result.errors.append("'max_loops' must be an integer >= 1.")
 
     # Optional booleans
-    for key in ("enable_ubi_crb", "python"):
+    for key in ("enable_ubi_crb", "python", "editable", "no_build_isolation", "run_regression_tests"):
         if key in cfg and cfg[key] is not None and not isinstance(cfg[key], bool):
             result.errors.append(f"'{key}' must be a boolean.")
 
@@ -130,6 +137,36 @@ def validate_config(
     _check_str_list(cfg, "pip_packages", result)
     _check_str_list(cfg, "probe_commands", result)
     _check_str_list(cfg, "python_path", result)
+    _check_str_list(cfg, "pip_constraints", result)
+
+    # Optional ci_runner selector
+    if "ci_runner" in cfg and cfg["ci_runner"] is not None:
+        cr = cfg["ci_runner"]
+        if not isinstance(cr, str) or cr not in _VALID_CI_RUNNERS:
+            result.errors.append(
+                f"'ci_runner' must be one of {sorted(_VALID_CI_RUNNERS)}, got {cr!r}."
+            )
+
+    # Optional extra_python_projects list of {name, path, ...}
+    if "extra_python_projects" in cfg and cfg["extra_python_projects"] is not None:
+        extras = cfg["extra_python_projects"]
+        if not isinstance(extras, list):
+            result.errors.append(
+                f"'extra_python_projects' must be a list, got {type(extras).__name__}."
+            )
+        else:
+            for idx, entry in enumerate(extras):
+                if not isinstance(entry, dict):
+                    result.errors.append(
+                        f"'extra_python_projects[{idx}]' must be a mapping with 'name' and 'path'."
+                    )
+                    continue
+                for req_field in ("name", "path"):
+                    val = entry.get(req_field)
+                    if not isinstance(val, str) or not val.strip():
+                        result.errors.append(
+                            f"'extra_python_projects[{idx}].{req_field}' must be a non-empty string."
+                        )
 
     if pkgs is not None:
         blocked = set(load_packages_data().get("blocked", ()))
