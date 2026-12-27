@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import shlex
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from forge.config.loader import default_enable_crb
@@ -26,6 +26,36 @@ _CONSTRAINTS_PATH = "/tmp/forge-constraints.txt"
 
 def _run_json(script: str) -> str:
     return "RUN " + json.dumps(["/bin/bash", "-lc", script])
+
+
+def validate_copy_source(src: str | Path, *, context_dir: Path | None = None) -> str:
+    """Validate and normalize a ``COPY`` source to a build-context-relative POSIX path.
+
+    Raises ``ValueError`` for empty paths, absolute paths outside ``context_dir``,
+    or paths containing ``..`` segments that escape the build context.
+    """
+    raw = str(src).strip()
+    if not raw:
+        raise ValueError("COPY source path must be a non-empty string.")
+
+    if context_dir is not None:
+        ctx = Path(context_dir).resolve()
+        cand_path = Path(raw)
+        resolved = cand_path.resolve() if cand_path.is_absolute() else (ctx / cand_path).resolve()
+        if resolved == ctx or ctx not in resolved.parents:
+            raise ValueError(
+                f"COPY source {raw!r} escapes build context {ctx}."
+            )
+        return resolved.relative_to(ctx).as_posix()
+
+    posix = PurePosixPath(raw.replace("\\", "/"))
+    if posix.is_absolute():
+        raise ValueError(f"COPY source must be context-relative, got absolute path: {raw!r}")
+    if ".." in posix.parts:
+        raise ValueError(f"COPY source must not contain '..' segments: {raw!r}")
+    if not posix.parts or posix.as_posix() == ".":
+        raise ValueError(f"COPY source path must name a file or directory inside context: {raw!r}")
+    return posix.as_posix()
 
 
 def python_setup_script(pyver: str) -> str:
@@ -68,6 +98,8 @@ def render_containerfile(
     merged_pkgs = list(
         dict.fromkeys([*packages, *(target.extra_packages if target else ())])
     )
+    repo_src = validate_copy_source(repo)
+    env_src = validate_copy_source(env_file_name)
     merged_constraints = merge_constraints(
         constraints,
         target.pip_constraints if target else (),
@@ -95,7 +127,7 @@ def render_containerfile(
         for key, value in target.env.items():
             lines.append(f"ENV {key}={value}")
 
-    lines.append(f"COPY {env_file_name} /etc/profile.d/forge.sh")
+    lines.append(f"COPY {env_src} /etc/profile.d/forge.sh")
     if enable_crb:
         crb = default_enable_crb() if enable_crb_script is None else enable_crb_script
         if crb:
@@ -121,7 +153,7 @@ def render_containerfile(
 
     build_cmds = [*probes, build_cmd] + ([install_cmd] if install_cmd else [])
     build_script = "set -eo pipefail\n" + "\n".join(build_cmds)
-    lines += ["", f"COPY {repo} /app/repo", _run_json(build_script)]
+    lines += ["", f"COPY {repo_src} /app/repo", _run_json(build_script)]
 
     chown_paths = ("/app", "/opt/venv") if python else ("/app",)
     lines.extend(user_directives(hardening, chown_paths=chown_paths))

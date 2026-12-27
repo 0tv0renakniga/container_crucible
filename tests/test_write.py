@@ -21,6 +21,7 @@ from forge.write import (
     render_containerfile,
     runtime_guidance,
     user_directives,
+    validate_copy_source,
     write_containerfile,
 )
 
@@ -205,6 +206,41 @@ class TestContainerfileRenderer:
         assert "--read-only" in text
         assert 'ENTRYPOINT ["/usr/local/bin/run-job"]' in text
         assert 'CMD ["/bin/bash", "-l"]' in text
+
+    def test_validate_copy_source_and_fail_closed_render(self, tmp_path: Path) -> None:
+        assert validate_copy_source("repo") == "repo"
+        assert validate_copy_source("sub/myrepo/") == "sub/myrepo"
+
+        ctx = tmp_path / "ctx"
+        inner = ctx / "nested" / "proj"
+        inner.mkdir(parents=True)
+        assert validate_copy_source(inner, context_dir=ctx) == "nested/proj"
+
+        for bad in ("", "   ", ".", "/abs/repo", "../escape", "sub/../../escape"):
+            with pytest.raises(ValueError):
+                validate_copy_source(bad)
+
+        with pytest.raises(ValueError, match="escapes build context"):
+            validate_copy_source(tmp_path / "outside", context_dir=ctx)
+
+        with pytest.raises(ValueError, match="context-relative"):
+            render_containerfile(
+                base_image="ubi8:8.10",
+                repo="/abs/path/to/repo",
+                packages=["gcc"],
+                build_cmd="make",
+                enable_crb=False,
+            )
+
+        with pytest.raises(ValueError, match="'..'"):
+            render_containerfile(
+                base_image="ubi8:8.10",
+                repo="proj",
+                packages=["gcc"],
+                build_cmd="make",
+                enable_crb=False,
+                env_file_name="../forge-env.sh",
+            )
 
 
 class TestCLIParser:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import re
 import shlex
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -372,11 +373,36 @@ class Prober:
             encoding="utf-8",
         )
 
+    def stage_context(self) -> str:
+        """Ensure the repo source is available as a relative path under ``work_dir``.
+
+        Preserves ``.git`` by default (e.g. for Makefile ``git describe`` calls)
+        and never mutates ``self.repo``.
+        """
+        repo_path = Path(self.repo).resolve()
+        work_path = self.work_dir.resolve()
+        if repo_path == work_path or repo_path in work_path.parents:
+            raise ValueError(
+                f"work_dir ({work_path}) cannot be identical to or inside repo ({repo_path})."
+            )
+        if work_path in repo_path.parents:
+            return repo_path.relative_to(work_path).as_posix()
+
+        work_path.mkdir(parents=True, exist_ok=True)
+        dest = work_path / "repo"
+        if dest.is_symlink() or dest.is_file():
+            dest.unlink()
+        elif dest.is_dir():
+            shutil.rmtree(dest)
+        shutil.copytree(repo_path, dest, symlinks=True)
+        return "repo"
+
     def write_containerfile(self) -> None:
+        repo_rel = self.stage_context()
         write_containerfile(
             self.containerfile,
             base_image=self.base,
-            repo=self.repo,
+            repo=repo_rel,
             packages=self.pkgs,
             build_cmd=self.build_cmd,
             probes=self.probes,
@@ -452,7 +478,9 @@ class Prober:
             self.io.stream(["podman", "rm", "-f", self.cname], echo=False)
         if self.args.verify:
             self.io.say("Verifying with a clean podman build + run")
-            if self.io.stream(["podman", "build", "-t", self.image, "."])[0]:
+            if self.io.stream(
+                ["podman", "build", "-f", str(self.containerfile), "-t", self.image, str(self.work_dir)]
+            )[0]:
                 return 1
             if self.io.stream(["podman", "run", "--rm", self.image])[0]:
                 return 1

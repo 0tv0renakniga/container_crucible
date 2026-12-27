@@ -15,6 +15,7 @@ from forge.write.compat_gate import (
 from forge.write.containerfile import (
     python_setup_script,
     render_containerfile,
+    validate_copy_source,
     write_containerfile,
 )
 from forge.write.hardening import (
@@ -58,6 +59,7 @@ __all__ = [
     "render_containerfile",
     "runtime_guidance",
     "user_directives",
+    "validate_copy_source",
     "write_compat_report",
     "write_containerfile",
 ]

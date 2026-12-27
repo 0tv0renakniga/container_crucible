@@ -4,6 +4,8 @@ import argparse
 import sys
 from pathlib import Path
 
+import pytest
+
 from forge.inspect import prober as prober_mod
 from forge.io import SessionIO
 
@@ -132,8 +134,65 @@ class TestSessionIO:
 
         assert (work / "forge-env.sh").is_file()
         assert (work / "Containerfile").is_file()
+        assert (work / "repo" / "Makefile").is_file()
+        cf_text = (work / "Containerfile").read_text(encoding="utf-8")
+        assert "COPY repo /app/repo" in cf_text
+        assert str(repo) not in cf_text
         assert log.is_file()
         assert "Wrote " in log.read_text(encoding="utf-8")
+
+    def test_stage_context_preserves_git_reuses_inner_and_guards_overlap(
+        self, tmp_path: Path
+    ) -> None:
+        # External repo with .git is copied into <work_dir>/repo without mutating source
+        repo = tmp_path / "src_repo"
+        (repo / ".git").mkdir(parents=True)
+        (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (repo / "Makefile").write_text("all:\n\t@true\n", encoding="utf-8")
+        work = tmp_path / "work"
+        io = SessionIO(work_dir=work, log_path=work / "probe.log", echo=False)
+        args = argparse.Namespace(max_loops=1, verify=True, keep=False, mode=None)
+        prober = prober_mod.Prober(
+            {"repo_name": str(repo)}, tmp_path / "cfg.yaml", args, work_dir=work, io=io
+        )
+        rel = prober.stage_context()
+        assert rel == "repo"
+        assert (work / "repo" / ".git" / "HEAD").is_file()
+        assert (repo / "Makefile").is_file()
+
+        # Repo already inside work_dir is referenced relatively without copying
+        inner = work / "nested" / "app"
+        inner.mkdir(parents=True)
+        (inner / "Makefile").write_text("all:\n\t@true\n", encoding="utf-8")
+        inner_prober = prober_mod.Prober(
+            {"repo_name": str(inner)}, tmp_path / "cfg2.yaml", args, work_dir=work, io=io
+        )
+        assert inner_prober.stage_context() == "nested/app"
+
+        # work_dir identical to or inside repo is rejected
+        bad_prober = prober_mod.Prober(
+            {"repo_name": str(repo)}, tmp_path / "cfg3.yaml", args, work_dir=repo / "build", io=io
+        )
+        with pytest.raises(ValueError, match="cannot be identical to or inside repo"):
+            bad_prober.stage_context()
+
+        # --verify builds using explicit -f Containerfile and work_dir context
+        recorded: list[list[str]] = []
+
+        def fake_stream(cmd, echo=None, cwd=None):
+            recorded.append(list(cmd))
+            return 0, ""
+
+        io.stream = fake_stream  # type: ignore[method-assign]
+        prober.start = lambda: True  # type: ignore[method-assign]
+        prober.sh = lambda script, echo=True: (0, "")  # type: ignore[method-assign]
+        with io:
+            rc = prober.run()
+        assert rc == 0
+        build_cmds = [c for c in recorded if c[:2] == ["podman", "build"]]
+        assert build_cmds == [
+            ["podman", "build", "-f", str(work / "Containerfile"), "-t", prober.image, str(work)]
+        ]
 
     def test_python_prepare_does_not_mark_aliased_installed_pip_unresolved(
         self, tmp_path: Path
