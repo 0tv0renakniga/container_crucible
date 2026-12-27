@@ -20,6 +20,13 @@ from forge.config.loader import (
 from forge.inspect.ci_runner import build_verify_run_cmd
 from forge.inspect.detect import PY2_ONLY, detect_project, scan_python
 from forge.inspect.diagnose import MODULE_TO_PIP, NEVRA, diagnose
+from forge.inspect.stages import (
+    DEFAULT_MARKER_DIR,
+    BuildEnv,
+    BuildStage,
+    order_stages,
+    wrap_stage_script,
+)
 from forge.inspect.venv_plan import (
     LocalPythonProject,
     VenvInstallPlan,
@@ -131,6 +138,36 @@ class Prober:
         self.sources: list[dict[str, str]] = list(cfg.get("source_builds") or [])
         self.tried: set[tuple[str, str]] = set()
         self.unresolved: list[str] = []
+        self.marker_dir = str(cfg.get("marker_dir") or DEFAULT_MARKER_DIR)
+        self.submodule_builds: list[BuildStage] = []
+        self.executable_builds: list[BuildStage] = []
+        self.build_env: BuildEnv | None = None
+        self.stage_error: str | None = None
+        has_stage_cfg = any(
+            cfg.get(k) for k in ("submodule_builds", "executable_builds", "build_env")
+        )
+        if has_stage_cfg:
+            try:
+                sub_raw = [
+                    BuildStage.from_mapping(item, kind="submodule", default_marker_dir=self.marker_dir)
+                    for item in (cfg.get("submodule_builds") or ())
+                ]
+                exe_raw = [
+                    BuildStage.from_mapping(item, kind="executable", default_marker_dir=self.marker_dir)
+                    for item in (cfg.get("executable_builds") or ())
+                ]
+                self.submodule_builds = order_stages(sub_raw)
+                self.executable_builds = order_stages(exe_raw)
+                b_env = BuildEnv.from_mapping(
+                    cfg.get("build_env"),
+                    python_venv_bin="/opt/venv/bin" if self.python else None,
+                )
+                for st in (*self.submodule_builds, *self.executable_builds):
+                    if st.prefix is not None:
+                        b_env = b_env.with_prefix(st.prefix)
+                self.build_env = b_env
+            except (TypeError, ValueError) as exc:
+                self.stage_error = str(exc)
         raw_extras = cfg.get("extra_python_projects") or ()
         self.venv_plan: VenvInstallPlan | None = None
         if raw_extras:
@@ -146,7 +183,10 @@ class Prober:
         return self.io.stream(["podman", "exec", self.cname, "bash", "-lc", script], echo=echo)
 
     def env_text(self) -> str:
-        extra = "".join(f"export {k}={shlex.quote(str(v))}\n" for k, v in self.user_env.items())
+        extra = ""
+        if self.build_env is not None:
+            extra += self.build_env.to_shell_exports()
+        extra += "".join(f"export {k}={shlex.quote(str(v))}\n" for k, v in self.user_env.items())
         if self.py_paths():
             extra = (
                 f"export PYTHONPATH={':'.join(self.py_paths())}${{PYTHONPATH:+:$PYTHONPATH}}\n"
@@ -166,10 +206,13 @@ class Prober:
         return pip_install_cmd(pkgs)
 
     def script_build(self) -> str:
+        sub_cmds = [wrap_stage_script(st, self.build_env) for st in self.submodule_builds]
+        exe_cmds = [wrap_stage_script(st, self.build_env) for st in self.executable_builds]
         extra_cmds = list(self.venv_plan.commands) if self.venv_plan else []
         cmds = (
-            [*self.probes, self.build_cmd]
+            [*self.probes, *sub_cmds, self.build_cmd]
             + ([self.install_cmd] if self.install_cmd else [])
+            + exe_cmds
             + extra_cmds
         )
         return "set -eo pipefail\n" + "\n".join(cmds)
@@ -187,10 +230,13 @@ class Prober:
         )
 
     def script_run(self) -> str:
+        sub_cmds = [wrap_stage_script(st, self.build_env) for st in self.submodule_builds]
+        exe_cmds = [wrap_stage_script(st, self.build_env) for st in self.executable_builds]
         extra_cmds = list(self.venv_plan.commands) if self.venv_plan else []
         cmds = (
-            [*self.probes, self.build_cmd]
+            [*self.probes, *sub_cmds, self.build_cmd]
             + ([self.install_cmd] if self.install_cmd else [])
+            + exe_cmds
             + extra_cmds
             + ([self.test_cmd] if self.test_cmd else [])
         )
@@ -420,6 +466,9 @@ class Prober:
             pip_packages=self.pips,
             python_path=self.py_paths(),
             source_builds=self.sources,
+            submodule_builds=self.submodule_builds,
+            executable_builds=self.executable_builds,
+            build_env=self.build_env,
             enable_crb=self.enable_crb,
             enable_crb_script=ENABLE_CRB,
             target=self.target,
@@ -432,6 +481,10 @@ class Prober:
     def run(self) -> int:
         self.io.say(f"Detected project type: {self.project['label']}")
         self.io.say(f"Build command: {self.build_cmd}")
+        if self.stage_error is not None:
+            self.io.say(f"ERROR (stages): {self.stage_error}")
+            print(f"Invalid build stage configuration: {self.stage_error}", file=sys.stderr)
+            return 1
         if self.venv_plan is not None:
             for warn in self.venv_plan.warnings:
                 self.io.say(f"WARN (venv plan): {warn}")

@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from forge.config.loader import default_enable_crb
+from forge.inspect.stages import BuildEnv, BuildStage, wrap_stage_script
 from forge.write.hardening import (
     HardeningOptions,
     cache_cleanup_suffix,
@@ -83,6 +84,9 @@ def render_containerfile(
     pip_packages: Sequence[str] = (),
     python_path: Sequence[str] = (),
     source_builds: Sequence[Mapping[str, str]] = (),
+    submodule_builds: Sequence[BuildStage] = (),
+    executable_builds: Sequence[BuildStage] = (),
+    build_env: BuildEnv | None = None,
     enable_crb: bool = True,
     enable_crb_script: str | None = None,
     target: TargetSpec | None = None,
@@ -123,6 +127,13 @@ def render_containerfile(
             "ENV VIRTUAL_ENV=/opt/venv",
             "ENV PATH=/opt/venv/bin:/usr/local/bin:$PATH",
         ]
+    if build_env is not None:
+        effective_env = build_env
+        for st in (*submodule_builds, *executable_builds):
+            if st.prefix is not None:
+                effective_env = effective_env.with_prefix(st.prefix)
+        for key, value in effective_env.to_env_dict().items():
+            lines.append(f"ENV {key}={value}")
     if python_path:
         lines.append(f"ENV PYTHONPATH={':'.join(python_path)}")
     if target and target.env:
@@ -155,7 +166,12 @@ def render_containerfile(
 
     build_cmds = [*probes, build_cmd] + ([install_cmd] if install_cmd else [])
     build_script = "set -eo pipefail\n" + "\n".join(build_cmds)
-    lines += ["", f"COPY {repo_src} /app/repo", _run_json(build_script)]
+    lines += ["", f"COPY {repo_src} /app/repo"]
+    for st in submodule_builds:
+        lines.append(_run_json(wrap_stage_script(st, build_env)))
+    lines.append(_run_json(build_script))
+    for st in executable_builds:
+        lines.append(_run_json(wrap_stage_script(st, build_env)))
 
     chown_paths = ("/app", "/opt/venv") if python else ("/app",)
     create_user = create_user_directive(hardening, chown_paths=chown_paths)

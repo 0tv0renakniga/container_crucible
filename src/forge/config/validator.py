@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from forge.config.loader import load_packages_data
+from forge.inspect.stages import DEFAULT_MARKER_DIR, BuildStage, order_stages
 
 _KNOWN_KEYS = frozenset(
     {
@@ -34,8 +35,13 @@ _KNOWN_KEYS = frozenset(
         "runtime_user",
         "permissions",
         "verify_read_only",
+        "submodule_builds",
+        "executable_builds",
+        "build_env",
+        "marker_dir",
     }
 )
+_ALLOWED_BUILD_ENV_KEYS = frozenset({"prefixes", "extra_path", "extra_cppflags", "extra_ldflags"})
 _VALID_CI_RUNNERS = frozenset({"auto", "gitlab-runner", "gitlab-ci-local"})
 _USERNAME_RX = re.compile(r"^[a-z_][a-z0-9_-]*$")
 _SAFE_ABS_PATH_RX = re.compile(r"^/[A-Za-z0-9._/\-]+$")
@@ -286,5 +292,68 @@ def validate_config(
                     result.errors.append(f"'permissions[{idx}].owner' is invalid: {owner!r}.")
                 if "recursive" in entry and not isinstance(entry["recursive"], bool):
                     result.errors.append(f"'permissions[{idx}].recursive' must be a boolean.")
+
+    # Optional marker_dir
+    if "marker_dir" in cfg and cfg["marker_dir"] is not None:
+        md = cfg["marker_dir"]
+        if (
+            not isinstance(md, str)
+            or md.strip() == "/"
+            or not _SAFE_ABS_PATH_RX.match(md.strip())
+            or ".." in md.strip().split("/")
+        ):
+            result.errors.append("'marker_dir' must be a safe absolute path (not '/').")
+
+    # Optional build_env mapping
+    if "build_env" in cfg and cfg["build_env"] is not None:
+        be = cfg["build_env"]
+        if not isinstance(be, dict):
+            result.errors.append(f"'build_env' must be a mapping, got {type(be).__name__}.")
+        else:
+            for k, v in be.items():
+                if k not in _ALLOWED_BUILD_ENV_KEYS:
+                    result.errors.append(
+                        f"Unknown 'build_env' key: {k!r} (allowed: {sorted(_ALLOWED_BUILD_ENV_KEYS)})."
+                    )
+                elif not isinstance(v, list) or not all(
+                    isinstance(item, str) and item.strip() for item in v
+                ):
+                    result.errors.append(f"'build_env.{k}' must be a list of non-empty strings.")
+
+    # Optional submodule_builds / executable_builds
+    raw_md = cfg.get("marker_dir")
+    md_valid = (
+        isinstance(raw_md, str)
+        and raw_md.strip() != "/"
+        and bool(_SAFE_ABS_PATH_RX.match(raw_md.strip()))
+        and ".." not in raw_md.strip().split("/")
+    )
+    default_md = raw_md.strip() if md_valid else DEFAULT_MARKER_DIR
+    for key, kind in (("submodule_builds", "submodule"), ("executable_builds", "executable")):
+        if key not in cfg or cfg[key] is None:
+            continue
+        raw_list = cfg[key]
+        if not isinstance(raw_list, list):
+            result.errors.append(f"'{key}' must be a list, got {type(raw_list).__name__}.")
+            continue
+        parsed_stages: list[BuildStage] = []
+        stage_ok = True
+        for idx, entry in enumerate(raw_list):
+            if not isinstance(entry, dict):
+                result.errors.append(f"'{key}[{idx}]' must be a mapping.")
+                stage_ok = False
+                continue
+            try:
+                parsed_stages.append(
+                    BuildStage.from_mapping(entry, kind=kind, default_marker_dir=default_md)
+                )
+            except (TypeError, ValueError) as exc:
+                result.errors.append(f"'{key}[{idx}]': {exc}")
+                stage_ok = False
+        if stage_ok and parsed_stages:
+            try:
+                order_stages(parsed_stages)
+            except ValueError as exc:
+                result.errors.append(f"'{key}': {exc}")
 
     return result
