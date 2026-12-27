@@ -4,7 +4,7 @@
 
 ## Current Baseline (`forge` branch)
 
-The working implementation lives in the `src/forge/` package (post-Slice 3; the legacy root `forge.py` has been retired) and is paired with `config.yaml` and `Containerfile`, verified against `test_repo_clones/LANLGeoMag`. The root `config.yaml` and `Containerfile` are baseline artifacts for this reference workflow.
+The working implementation lives in the `src/forge/` package (post-Slice 8; the legacy root `forge.py` has been retired) and is verified against `test_repo_clones/LANLGeoMag`, with root `config.yaml` and `Containerfile` provided as optional baseline artifacts for this reference workflow.
 
 - Target blueprints live in `docs/directory_structure.md` and `docs/forge_architecture.md`.
 - Refactor phases and handoff rules live in `docs/refactor_phases.md` (now including Slices 4–8).
@@ -38,12 +38,18 @@ When `--mode` is omitted, `forge` defaults to baseline rendering (no target prof
 - `src/forge/cli.py` — argument parser and `main()` entry point; loads and validates config before probing, then runs `Prober`.
 - `src/forge/__main__.py` — `python -m forge` entry point delegating to `forge.cli.main()` (also wired to the `forge` console script).
 - `src/forge/io.py` — top-level `SessionIO` helper for streaming subprocess output and logging with injectable `work_dir` / `log_path`.
-- `src/forge/inspect/` — `detect.py` (static build-system and Python import scanning), `diagnose.py` (log regexes to dependency fixes), and `prober.py` (Podman probe/retry loop).
+- `src/forge/inspect/` — `detect.py` (static build-system and Python import scanning), `diagnose.py` (log regexes to dependency fixes), `prober.py` (Podman probe/retry loop), `venv_plan.py` (multi-project `/opt/venv` ordering, editable installs, conflict reporting, and `PYTHONPATH` shadowing guard), and `ci_runner.py` (test/CI signal detection, regression status separation, and GitLab runner sync guardrails).
 - `src/forge/config/` — `loader.py` (bundled defaults and YAML/JSON config loading) and `validator.py` (config schema/path validation returning `ValidationResult`).
 - `src/forge/data/` — bundled lookup tables and templates (`packages.json`, `source_recipes.json`, `base_quay_imgs.json`, `env_template.sh`) loaded via `importlib.resources`.
-- `src/forge/write/` — `containerfile.py` (renderer), `hardening.py`, `versioning.py`, and `targets/` (`base.py`, `ci.py`, `airflow.py`) for target-specific profiles.
+- `src/forge/registry/` — `consolidate.py` (`podman images -a` inventory, `Containerfile`/manifest parsing, set-intersection consolidation, and `src/forge/data/` write guard).
+- `src/forge/write/` — `containerfile.py` (renderer), `hardening.py` (hardening options and helpers), `versioning.py` (constraint normalization and compatibility pinning), and `targets/` (`base.py`, `ci.py`, `airflow.py`) for target-specific profiles.
+- `src/forge/write/compat_gate.py` — offline Trivy/OSV/Syft/generic SBOM and vulnerability ingestion, the `accepted` / `pinned_fallback` / `waived` gate, waiver expiration handling, and `numpy<2` reuse.
 
-Current unit-test coverage lives in `tests/`: `test_detect.py`, `test_diagnose.py`, `test_config_validator.py`, `test_io.py`, and `test_write.py`.
+Current unit-test coverage lives in `tests/`: `test_detect.py`, `test_diagnose.py`, `test_config_validator.py`, `test_io.py`, `test_write.py`, `test_collect_matrix.py`, `test_multi_project_venv.py`, `test_ci_runner.py`, `test_consolidate.py`, and `test_compat_gate.py`.
+
+### Library APIs (Post-Slice 8)
+
+Consolidation (`forge.registry.consolidate`), regression suites (`forge.inspect.ci_runner`), and compatibility gating (`forge.write.compat_gate`) are currently library APIs; no new CLI flags have been added for them yet. Existing CLI flags and entry points remain unchanged.
 
 ### Accessing `inspect.diagnose` Module Constants
 
