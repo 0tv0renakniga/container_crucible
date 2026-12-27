@@ -20,7 +20,9 @@ from forge.write.containerfile import (
 )
 from forge.write.hardening import (
     HardeningOptions,
+    PermissionRule,
     cache_cleanup_suffix,
+    permission_directives,
     runtime_guidance,
     user_directives,
 )
@@ -39,6 +41,7 @@ __all__ = [
     "CompatGateReport",
     "GateDecision",
     "HardeningOptions",
+    "PermissionRule",
     "TargetSpec",
     "VulnerabilityFinding",
     "Waiver",
@@ -54,6 +57,7 @@ __all__ = [
     "normalize_constraints",
     "parse_findings",
     "parse_waivers",
+    "permission_directives",
     "pip_install_cmd",
     "python_setup_script",
     "render_containerfile",

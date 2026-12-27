@@ -31,9 +31,16 @@ _KNOWN_KEYS = frozenset(
         "no_build_isolation",
         "run_regression_tests",
         "ci_runner",
+        "runtime_user",
+        "permissions",
+        "verify_read_only",
     }
 )
 _VALID_CI_RUNNERS = frozenset({"auto", "gitlab-runner", "gitlab-ci-local"})
+_USERNAME_RX = re.compile(r"^[a-z_][a-z0-9_-]*$")
+_SAFE_ABS_PATH_RX = re.compile(r"^/[A-Za-z0-9._/\-]+$")
+_OCTAL_MODE_RX = re.compile(r"^[0-7]{3,4}$")
+_OWNER_RX = re.compile(r"^[a-z0-9_][a-z0-9_-]*(?::[a-z0-9_][a-z0-9_-]*)?$")
 _PYVER_RX = re.compile(r"^\d+\.\d+$")
 
 
@@ -118,7 +125,14 @@ def validate_config(
             result.errors.append("'max_loops' must be an integer >= 1.")
 
     # Optional booleans
-    for key in ("enable_ubi_crb", "python", "editable", "no_build_isolation", "run_regression_tests"):
+    for key in (
+        "enable_ubi_crb",
+        "python",
+        "editable",
+        "no_build_isolation",
+        "run_regression_tests",
+        "verify_read_only",
+    ):
         if key in cfg and cfg[key] is not None and not isinstance(cfg[key], bool):
             result.errors.append(f"'{key}' must be a boolean.")
 
@@ -217,5 +231,60 @@ def validate_config(
                     result.errors.append(
                         f"'source_builds[{idx}].script' must be a non-empty string."
                     )
+
+    # Optional runtime_user (str or {name, uid?, gid?})
+    if "runtime_user" in cfg and cfg["runtime_user"] is not None:
+        ru = cfg["runtime_user"]
+        if isinstance(ru, str):
+            if not _USERNAME_RX.match(ru.strip()):
+                result.errors.append(f"Invalid 'runtime_user': {ru!r}.")
+        elif isinstance(ru, dict):
+            name = ru.get("name")
+            if not isinstance(name, str) or not _USERNAME_RX.match(name.strip()):
+                result.errors.append(f"Invalid 'runtime_user.name': {name!r}.")
+            for id_key in ("uid", "gid"):
+                if id_key in ru and ru[id_key] is not None:
+                    val = ru[id_key]
+                    if not _is_strict_int(val) or val <= 0:
+                        result.errors.append(f"'runtime_user.{id_key}' must be a positive integer.")
+        else:
+            result.errors.append("'runtime_user' must be a username string or mapping.")
+
+    # Optional permissions list of {path, mode?, owner?, recursive?}
+    if "permissions" in cfg and cfg["permissions"] is not None:
+        perms = cfg["permissions"]
+        if not isinstance(perms, list):
+            result.errors.append(f"'permissions' must be a list, got {type(perms).__name__}.")
+        else:
+            for idx, entry in enumerate(perms):
+                if not isinstance(entry, dict):
+                    result.errors.append(f"'permissions[{idx}]' must be a mapping.")
+                    continue
+                p_val = entry.get("path")
+                if (
+                    not isinstance(p_val, str)
+                    or p_val.strip() == "/"
+                    or not _SAFE_ABS_PATH_RX.match(p_val.strip())
+                    or ".." in p_val.strip().split("/")
+                ):
+                    result.errors.append(
+                        f"'permissions[{idx}].path' must be a safe absolute path (not '/')."
+                    )
+                mode = entry.get("mode")
+                owner = entry.get("owner")
+                if mode is None and owner is None:
+                    result.errors.append(
+                        f"'permissions[{idx}]' requires at least one of 'mode' or 'owner'."
+                    )
+                if mode is not None and (
+                    not isinstance(mode, str) or not _OCTAL_MODE_RX.match(mode.strip())
+                ):
+                    result.errors.append(f"'permissions[{idx}].mode' must be an octal mode string.")
+                if owner is not None and (
+                    not isinstance(owner, str) or not _OWNER_RX.match(owner.strip())
+                ):
+                    result.errors.append(f"'permissions[{idx}].owner' is invalid: {owner!r}.")
+                if "recursive" in entry and not isinstance(entry["recursive"], bool):
+                    result.errors.append(f"'permissions[{idx}].recursive' must be a boolean.")
 
     return result

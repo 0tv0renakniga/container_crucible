@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -314,4 +314,53 @@ def run_regression_suite(
         output=out,
         warnings=warnings,
         signals=signals,
+    )
+
+
+def build_verify_run_cmd(
+    image: str,
+    *,
+    read_only: bool = False,
+    drop_caps: bool = False,
+    tmpfs_paths: Sequence[str] = ("/tmp",),
+    test_cmd: str | None = None,
+) -> list[str]:
+    """Construct a ``podman run --rm`` command for ``--verify`` smoke checks."""
+    cmd = ["podman", "run", "--rm"]
+    if read_only:
+        cmd.append("--read-only")
+        for mp in dict.fromkeys(tmpfs_paths):
+            cmd.extend(["--tmpfs", f"{mp}:rw,nosuid,nodev"])
+    if drop_caps:
+        cmd.extend(["--cap-drop=ALL", "--security-opt=no-new-privileges"])
+    cmd.append(image)
+    if test_cmd and test_cmd.strip():
+        cmd.extend(["/bin/bash", "-lc", test_cmd])
+    return cmd
+
+
+def verify_smoke_run(
+    image: str,
+    *,
+    runner: Callable[[list[str]], tuple[int, str]],
+    read_only: bool = False,
+    drop_caps: bool = False,
+    tmpfs_paths: Sequence[str] = ("/tmp",),
+    test_cmd: str | None = None,
+) -> RegressionReport:
+    """Execute a smoke verification command via an injectable runner."""
+    cmd = build_verify_run_cmd(
+        image,
+        read_only=read_only,
+        drop_caps=drop_caps,
+        tmpfs_paths=tmpfs_paths,
+        test_cmd=test_cmd,
+    )
+    rc, out = runner(cmd)
+    return RegressionReport(
+        build_status="build_pass",
+        regression_status="regression_pass" if rc == 0 else "regression_fail",
+        command=" ".join(cmd),
+        returncode=rc,
+        output=out,
     )

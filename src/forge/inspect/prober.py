@@ -17,6 +17,7 @@ from forge.config.loader import (
     load_packages_data,
     load_source_recipes,
 )
+from forge.inspect.ci_runner import build_verify_run_cmd
 from forge.inspect.detect import PY2_ONLY, detect_project, scan_python
 from forge.inspect.diagnose import MODULE_TO_PIP, NEVRA, diagnose
 from forge.inspect.venv_plan import (
@@ -27,6 +28,7 @@ from forge.inspect.venv_plan import (
 )
 from forge.io import SessionIO
 from forge.write.containerfile import python_setup_script, write_containerfile
+from forge.write.hardening import HardeningOptions
 from forge.write.targets import TargetSpec, airflow_target, ci_target
 from forge.write.versioning import pip_install_cmd
 
@@ -78,6 +80,11 @@ class Prober:
         self.containerfile = self.work_dir / CONTAINERFILE.name
         self.log_file = self.io.log_path or (self.work_dir / LOG_FILE.name)
         self.target = target if target is not None else _resolve_target(getattr(args, "mode", None))
+        self.hardening = HardeningOptions.from_config(cfg)
+        self.verify_read_only = bool(
+            cfg.get("verify_read_only", False)
+            or (self.hardening is not None and self.hardening.read_only_rootfs)
+        )
 
         self.base = cfg.get("base_image", DEFAULT_BASE)
         self.image = cfg.get("image_name", "rhel8-auto-probe")
@@ -416,6 +423,7 @@ class Prober:
             enable_crb=self.enable_crb,
             enable_crb_script=ENABLE_CRB,
             target=self.target,
+            hardening=self.hardening,
             env_file_name=self.env_file.name,
         )
         self.io.say(f"Wrote {self.containerfile}")
@@ -482,7 +490,12 @@ class Prober:
                 ["podman", "build", "-f", str(self.containerfile), "-t", self.image, str(self.work_dir)]
             )[0]:
                 return 1
-            if self.io.stream(["podman", "run", "--rm", self.image])[0]:
+            run_cmd = build_verify_run_cmd(
+                self.image,
+                read_only=self.verify_read_only,
+                drop_caps=bool(self.hardening and self.hardening.drop_caps),
+            )
+            if self.io.stream(run_cmd)[0]:
                 return 1
         else:
             print(

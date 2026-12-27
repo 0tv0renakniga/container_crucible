@@ -10,8 +10,10 @@ from forge.config.loader import default_enable_crb
 from forge.write.hardening import (
     HardeningOptions,
     cache_cleanup_suffix,
+    create_user_directive,
+    permission_directives,
     runtime_guidance,
-    user_directives,
+    switch_user_directive,
 )
 from forge.write.targets.base import TargetSpec
 from forge.write.versioning import (
@@ -156,7 +158,14 @@ def render_containerfile(
     lines += ["", f"COPY {repo_src} /app/repo", _run_json(build_script)]
 
     chown_paths = ("/app", "/opt/venv") if python else ("/app",)
-    lines.extend(user_directives(hardening, chown_paths=chown_paths))
+    create_user = create_user_directive(hardening, chown_paths=chown_paths)
+    if create_user is not None:
+        lines.append(create_user)
+    if hardening is not None and hardening.permissions:
+        lines.extend(permission_directives(hardening.permissions))
+    switch_user = switch_user_directive(hardening)
+    if switch_user is not None:
+        lines.append(switch_user)
     lines.extend(runtime_guidance(hardening))
 
     if target and target.entrypoint:
