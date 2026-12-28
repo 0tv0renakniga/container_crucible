@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import re
 import shlex
 import subprocess
 import sys
@@ -7,6 +9,36 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self, TextIO
+
+logger = logging.getLogger(__name__)
+_SECRET_FLAG_RX = re.compile(r"(token|password|passwd|secret|api[-_]?key|auth)", re.IGNORECASE)
+_ENV_ASSIGN_RX = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+
+
+def _safe_cmd_summary(cmd: Sequence[str], limit: int = 6) -> str:
+    """Return a short command preview with secret-like flag/env values redacted."""
+    parts: list[str] = []
+    redact_next = False
+    for tok in cmd[:limit]:
+        if redact_next:
+            parts.append("<redacted>")
+            redact_next = False
+            continue
+        m_env = _ENV_ASSIGN_RX.match(tok)
+        if m_env and _SECRET_FLAG_RX.search(m_env.group(1)):
+            parts.append(f"{m_env.group(1)}=<redacted>")
+            continue
+        if tok.startswith("-") and _SECRET_FLAG_RX.search(tok):
+            if "=" in tok:
+                k, _ = tok.split("=", 1)
+                parts.append(f"{k}=<redacted>")
+            else:
+                parts.append(tok)
+                redact_next = True
+            continue
+        parts.append(shlex.quote(tok))
+    suffix = " ..." if len(cmd) > limit else ""
+    return " ".join(parts) + suffix
 
 
 @dataclass
@@ -69,13 +101,14 @@ class SessionIO:
     ) -> tuple[int, str]:
         """Run ``cmd``, stream output live, return ``(returncode, full_output)``."""
         if not cmd:
+            logger.error(
+                "boundary=io event=empty_command "
+                'hint="Pass a non-empty command sequence to SessionIO.stream"'
+            )
             return 127, "empty command"
         cmd_list = list(cmd)
-        header = (
-            "$ "
-            + " ".join(shlex.quote(c) for c in cmd_list[:6])
-            + (" ..." if len(cmd_list) > 6 else "")
-        )
+        safe_cmd = _safe_cmd_summary(cmd_list)
+        header = "$ " + safe_cmd
         should_echo = self.echo if echo is None else echo
         if should_echo:
             print(header, flush=True)
@@ -92,6 +125,13 @@ class SessionIO:
                 cwd=cwd,
             )
         except OSError as exc:
+            logger.error(
+                "boundary=io event=exec_oserror cmd=%s cwd=%s error=%s "
+                'hint="Verify executable exists in PATH and has execute permission"',
+                safe_cmd,
+                cwd,
+                exc,
+            )
             return 127, str(exc)
 
         buf: list[str] = []
@@ -104,4 +144,12 @@ class SessionIO:
                     self._write_log(line)
                     buf.append(line)
             rc = proc.wait()
+        if rc != 0:
+            logger.warning(
+                "boundary=io event=exec_nonzero cmd=%s cwd=%s rc=%d "
+                'hint="Check forge.log for full command output"',
+                safe_cmd,
+                cwd,
+                rc,
+            )
         return rc, "".join(buf)

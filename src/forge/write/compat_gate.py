@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
@@ -14,6 +15,7 @@ from forge.write.versioning import (
     normalize_constraints,
 )
 
+logger = logging.getLogger(__name__)
 _DATA_DIR = (Path(__file__).resolve().parent.parent / "data").resolve()
 
 
@@ -246,10 +248,19 @@ def _parse_generic_list(items: Sequence[Any], *, source: str = "generic") -> lis
 def parse_findings(payload: Any) -> list[VulnerabilityFinding]:
     """Parse Trivy, OSV, Syft/SBOM-style, or generic vulnerability JSON payloads."""
     if payload is None:
+        logger.warning(
+            "boundary=compat_gate event=empty_findings_payload "
+            'hint="Verify scanner produced a non-empty vulnerability report"'
+        )
         return []
     if isinstance(payload, list):
         return _parse_generic_list(payload)
     if not isinstance(payload, Mapping):
+        logger.error(
+            "boundary=compat_gate event=invalid_findings_type got_type=%s "
+            'hint="Supply a JSON object or array for vulnerability findings"',
+            type(payload).__name__,
+        )
         raise TypeError(f"Expected JSON object or array for findings, got {type(payload).__name__}.")
     if "Results" in payload:
         return _parse_trivy(payload)
@@ -259,13 +270,25 @@ def parse_findings(payload: Any) -> list[VulnerabilityFinding]:
         return _parse_generic_list(payload["findings"])
     if "artifacts" in payload and isinstance(payload["artifacts"], list):
         return _parse_generic_list(payload["artifacts"], source="syft")
+    logger.warning(
+        "boundary=compat_gate event=generic_findings_fallback keys=%s "
+        'hint="Expected Trivy Results, OSV results, findings[], or artifacts[]"',
+        ",".join(sorted(str(k) for k in payload)),
+    )
     return _parse_generic_list([payload])
 
 
 def load_findings_file(path: Path) -> list[VulnerabilityFinding]:
     """Read vulnerability findings from a local JSON file (no network calls)."""
     raw = Path(path).read_text(encoding="utf-8")
-    return parse_findings(json.loads(raw) if raw.strip() else [])
+    if not raw.strip():
+        logger.warning(
+            "boundary=compat_gate event=empty_findings_file path=%s "
+            'hint="Confirm scanner output file is populated"',
+            path,
+        )
+        return []
+    return parse_findings(json.loads(raw))
 
 
 def parse_waivers(payload: Any) -> list[Waiver]:
@@ -277,10 +300,19 @@ def parse_waivers(payload: Any) -> list[Waiver]:
     elif isinstance(payload, list):
         items = payload
     else:
+        logger.error(
+            "boundary=compat_gate event=invalid_waivers_type got_type=%s "
+            'hint="Supply a JSON array or object with a waivers list"',
+            type(payload).__name__,
+        )
         raise TypeError("Expected JSON array or object with 'waivers' list.")
     waivers: list[Waiver] = []
     for entry in items:
         if not isinstance(entry, Mapping):
+            logger.error(
+                "boundary=compat_gate event=invalid_waiver_entry got_type=%s",
+                type(entry).__name__,
+            )
             raise TypeError("Each waiver entry must be a mapping.")
         expires_raw = entry.get("expires")
         exp = expires_raw if isinstance(expires_raw, date) else date.fromisoformat(str(expires_raw))
@@ -299,7 +331,13 @@ def parse_waivers(payload: Any) -> list[Waiver]:
 def load_waivers_file(path: Path) -> list[Waiver]:
     """Read waiver definitions from a local JSON file."""
     raw = Path(path).read_text(encoding="utf-8")
-    return parse_waivers(json.loads(raw) if raw.strip() else [])
+    if not raw.strip():
+        logger.warning(
+            "boundary=compat_gate event=empty_waivers_file path=%s",
+            path,
+        )
+        return []
+    return parse_waivers(json.loads(raw))
 
 
 def _match_waiver(finding: VulnerabilityFinding, waivers: Sequence[Waiver]) -> Waiver | None:
@@ -354,6 +392,13 @@ def evaluate_compat_gate(
                 )
                 continue
             expired = waiver
+            logger.warning(
+                "boundary=compat_gate event=waiver_expired vuln_id=%s package=%s expires=%s "
+                'hint="Renew waiver or remediate vulnerability"',
+                finding.vuln_id,
+                finding.package,
+                waiver.expires.isoformat(),
+            )
             warnings.append(
                 f"Expired waiver for {finding.vuln_id} ({finding.package}, "
                 f"expired {waiver.expires.isoformat()}); re-evaluating via compatibility gate."
@@ -392,6 +437,22 @@ def evaluate_compat_gate(
         else:
             fallback = None
 
+        if fallback is None:
+            logger.error(
+                "boundary=compat_gate event=gate_rejected_no_fallback vuln_id=%s package=%s "
+                'hint="Provide fallback_pins or installed_version so a safe pin can be applied"',
+                finding.vuln_id,
+                finding.package,
+            )
+        else:
+            logger.warning(
+                "boundary=compat_gate event=gate_rejected vuln_id=%s package=%s fallback=%s "
+                'hint="Review fallback pin or update package compatibility"',
+                finding.vuln_id,
+                finding.package,
+                fallback,
+            )
+
         decisions.append(
             GateDecision(
                 finding=finding,
@@ -418,12 +479,22 @@ def write_compat_report(
     """Write policy/waiver report outside ``src/forge/data/``."""
     out = Path(output_path).resolve()
     if out == _DATA_DIR or _DATA_DIR in out.parents:
+        logger.error(
+            "boundary=compat_gate event=data_dir_guardrail path=%s "
+            'hint="Write compat reports outside src/forge/data/"',
+            out,
+        )
         raise ValueError(f"Refusing to write report inside bundled data directory: {out}")
     if fmt == "json":
         content = json.dumps(report.to_dict(), indent=2) + "\n"
     elif fmt == "markdown":
         content = report.render_markdown()
     else:
+        logger.error(
+            "boundary=compat_gate event=unsupported_report_format fmt=%r "
+            'hint="Use fmt=markdown or fmt=json"',
+            fmt,
+        )
         raise ValueError(f"Unsupported report format: {fmt!r} (expected 'markdown' or 'json').")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(content, encoding="utf-8")

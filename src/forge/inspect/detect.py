@@ -1,16 +1,26 @@
 from __future__ import annotations
 
 import ast
+import logging
 import os
 import re
 import warnings
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------
 # Project detection
 # --------------------------------------------------------------------------
 def detect_project(repo: Path) -> dict:
+    repo = Path(repo)
+    if not repo.is_dir():
+        logger.warning(
+            "boundary=inspect.detect event=repo_missing path=%s "
+            'hint="Verify repository directory exists before detection"',
+            repo,
+        )
     has = lambda *names: any((repo / n).exists() for n in names)
     python = has("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt")
     info = {"python": python, "pkgs": [], "pips": [], "label": "unknown",
@@ -39,6 +49,12 @@ def detect_project(repo: Path) -> dict:
         info.update(label="python",
                     build=("cd /app/repo && { [ ! -f requirements.txt ] || "
                            "pip install -r requirements.txt; } && pip install ."))
+    if info["label"] == "unknown":
+        logger.warning(
+            "boundary=inspect.detect event=project_unknown path=%s "
+            'hint="Specify build_cmd manually in config.yaml"',
+            repo,
+        )
     return info
 
 
@@ -78,7 +94,12 @@ def scan_python(repo: Path, max_files: int = 5000) -> dict:
                 try:
                     with fp.open("rb") as f:
                         head = f.readline(200)
-                except OSError:
+                except OSError as exc:
+                    logger.warning(
+                        "boundary=inspect.detect event=file_read_error path=%s error=%s",
+                        fp,
+                        exc,
+                    )
                     continue
                 if head.startswith(b"#!") and b"python" in head:
                     files.append(fp)
@@ -86,6 +107,12 @@ def scan_python(repo: Path, max_files: int = 5000) -> dict:
         if has_py and rootp != repo:
             local.add(rootp.name)
         if len(files) >= max_files:
+            logger.warning(
+                "boundary=inspect.detect event=scan_truncated path=%s max_files=%d "
+                'hint="Increase max_files if imports may be missed"',
+                repo,
+                max_files,
+            )
             break
 
     imports: set[str] = set()
@@ -95,7 +122,12 @@ def scan_python(repo: Path, max_files: int = 5000) -> dict:
         for fp in files:
             try:
                 src = fp.read_text(encoding="utf-8", errors="replace")[:2_000_000]
-            except OSError:
+            except OSError as exc:
+                logger.warning(
+                    "boundary=inspect.detect event=file_read_error path=%s error=%s",
+                    fp,
+                    exc,
+                )
                 continue
             try:
                 for node in ast.walk(ast.parse(src)):
@@ -105,6 +137,10 @@ def scan_python(repo: Path, max_files: int = 5000) -> dict:
                         imports.add(node.module.split(".")[0])
             except (SyntaxError, ValueError):
                 py2_files += 1
+                logger.debug(
+                    "boundary=inspect.detect event=ast_parse_fallback path=%s",
+                    fp,
+                )
                 for m in IMPORT_RX.finditer(src):
                     if m.group(1):
                         imports.add(m.group(1).split(".")[0])
@@ -113,6 +149,13 @@ def scan_python(repo: Path, max_files: int = 5000) -> dict:
                             tok = part.strip().split(" ")[0].split(".")[0]
                             if tok:
                                 imports.add(tok)
+    if py2_files:
+        logger.warning(
+            "boundary=inspect.detect event=ast_parse_fallback_summary path=%s count=%d "
+            'hint="Files may contain Python 2 syntax; regex import fallback was used"',
+            repo,
+            py2_files,
+        )
     imports.discard("__future__")
     imports.discard("__main__")
     third = sorted(i for i in imports if i and i not in local)

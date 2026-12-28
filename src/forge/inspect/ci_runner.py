@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 import shutil
 import subprocess
@@ -7,6 +8,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _MAKEFILE_NAMES = ("Makefile", "makefile", "GNUmakefile")
 _MAKE_TARGET_RX = re.compile(r"^([A-Za-z_][\w.-]*)\s*:(?![=])")
@@ -71,7 +74,12 @@ class RegressionReport:
 def _read_text_safe(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except OSError as exc:
+        logger.warning(
+            "boundary=inspect.ci_runner event=file_read_error path=%s error=%s",
+            path,
+            exc,
+        )
         return ""
 
 
@@ -99,6 +107,11 @@ def detect_test_signals(repo: Path) -> TestSignals:
     root = Path(repo)
     sig = TestSignals()
     if not root.is_dir():
+        logger.warning(
+            "boundary=inspect.ci_runner event=repo_missing path=%s "
+            'hint="Verify repository directory exists before scanning test signals"',
+            root,
+        )
         return sig
 
     if (root / ".gitlab-ci.yml").is_file():
@@ -137,7 +150,12 @@ def detect_test_signals(repo: Path) -> TestSignals:
                     or item.name == "run_all.py"
                 ):
                     test_files.append(item)
-        except OSError:
+        except OSError as exc:
+            logger.warning(
+                "boundary=inspect.ci_runner event=dir_scan_error path=%s error=%s",
+                sdir,
+                exc,
+            )
             continue
     sig.has_unittest_files = bool(test_files)
 
@@ -153,6 +171,13 @@ def detect_test_signals(repo: Path) -> TestSignals:
     elif sig.makefile_test_targets:
         sig.suggested_cmd = f"make {sig.makefile_test_targets[0]}"
 
+    if sig.suggested_cmd is None:
+        logger.warning(
+            "boundary=inspect.ci_runner event=test_signal_miss path=%s "
+            'hint="Specify test_cmd manually in config.yaml if regression tests exist"',
+            root,
+        )
+
     return sig
 
 
@@ -167,6 +192,11 @@ def check_git_sync_guardrails(
         return GitSyncStatus(is_git_repo=False)
 
     if not shutil.which("git"):
+        logger.warning(
+            "boundary=inspect.ci_runner event=git_missing path=%s "
+            'hint="Install git or add it to PATH to enable CI sync guardrails"',
+            root,
+        )
         return GitSyncStatus(
             is_git_repo=True,
             warnings=["git not found in PATH; unable to verify local change sync for CI runner."],
@@ -180,12 +210,22 @@ def check_git_sync_guardrails(
             check=False,
         )
     except OSError as exc:
+        logger.warning(
+            "boundary=inspect.ci_runner event=git_status_oserror path=%s error=%s",
+            root,
+            exc,
+        )
         return GitSyncStatus(
             is_git_repo=True,
             warnings=[f"Could not inspect git status for CI sync guardrails: {exc}"],
         )
 
     if proc.returncode != 0:
+        logger.warning(
+            "boundary=inspect.ci_runner event=git_status_failed path=%s rc=%d",
+            root,
+            proc.returncode,
+        )
         return GitSyncStatus(
             is_git_repo=True,
             warnings=["git status failed; unable to verify local change sync for CI runner."],
@@ -231,6 +271,11 @@ def plan_ci_runner(
     """Build a side-effect-free plan for running ``.gitlab-ci.yml`` locally."""
     signals = detect_test_signals(repo)
     if not signals.has_gitlab_ci:
+        logger.warning(
+            "boundary=inspect.ci_runner event=gitlab_ci_missing path=%s "
+            'hint="Add .gitlab-ci.yml to enable local CI runner planning"',
+            repo,
+        )
         return {
             "available": False,
             "runner": None,
@@ -248,6 +293,11 @@ def plan_ci_runner(
     sync = check_git_sync_guardrails(repo, runner_name=runner_label)
     warnings = list(sync.warnings)
     if chosen is None:
+        logger.warning(
+            "boundary=inspect.ci_runner event=ci_runner_missing runner=%s "
+            'hint="Install gitlab-ci-local or gitlab-runner to run CI locally"',
+            runner_label,
+        )
         warnings.append(
             f"Requested CI runner ({runner_label}) not found in PATH; install it to run locally."
         )
@@ -277,6 +327,10 @@ def run_regression_suite(
     """Opt-in regression-test executor with clear status separation."""
     signals = detect_test_signals(repo)
     if not build_ok:
+        logger.warning(
+            "boundary=inspect.ci_runner event=regression_skipped reason=build_failed repo=%s",
+            repo,
+        )
         return RegressionReport(
             build_status="build_fail",
             regression_status="skipped_no_tests",
@@ -293,6 +347,11 @@ def run_regression_suite(
 
     cmd = test_cmd if (test_cmd and test_cmd.strip()) else signals.suggested_cmd
     if not cmd:
+        logger.warning(
+            "boundary=inspect.ci_runner event=regression_skipped reason=no_tests repo=%s "
+            'hint="Provide explicit test_cmd to run regression tests"',
+            repo,
+        )
         return RegressionReport(
             build_status="build_pass",
             regression_status="skipped_no_tests",
@@ -306,6 +365,14 @@ def run_regression_suite(
 
     rc, out = runner(cmd)
     status = "regression_pass" if rc == 0 else "regression_fail"
+    if rc != 0:
+        logger.error(
+            "boundary=inspect.ci_runner event=regression_failed repo=%s cmd=%s rc=%d "
+            'hint="Inspect test output or run test_cmd directly to diagnose"',
+            repo,
+            cmd,
+            rc,
+        )
     return RegressionReport(
         build_status="build_pass",
         regression_status=status,
@@ -357,6 +424,16 @@ def verify_smoke_run(
         test_cmd=test_cmd,
     )
     rc, out = runner(cmd)
+    if rc != 0:
+        logger.error(
+            "boundary=inspect.ci_runner event=verify_smoke_failed image=%s rc=%d "
+            "read_only=%s drop_caps=%s "
+            'hint="Inspect smoke output and --read-only/--cap-drop permissions"',
+            image,
+            rc,
+            read_only,
+            drop_caps,
+        )
     return RegressionReport(
         build_status="build_pass",
         regression_status="regression_pass" if rc == 0 else "regression_fail",

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 from collections.abc import Mapping
 from importlib.resources import files
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any
 
 import yaml
 
+logger = logging.getLogger(__name__)
 _DATA_PKG = "forge.data"
 
 
@@ -54,6 +56,11 @@ def default_enable_crb() -> str:
             snippet = entry.get("enable_crb")
             if isinstance(snippet, str) and snippet:
                 return snippet
+    logger.warning(
+        "boundary=config.loader event=crb_snippet_fallback default_base=%s "
+        'hint="Add an enable_crb entry for default_base in base_quay_imgs.json"',
+        default_base,
+    )
     return ""
 
 
@@ -79,15 +86,40 @@ def load_config_file(config_path: Path) -> dict[str, Any]:
     """Load a user YAML or JSON config file without mutating bundled data."""
     path = Path(config_path)
     if not path.is_file():
+        logger.error(
+            "boundary=config.loader event=config_not_found path=%s "
+            'hint="Verify the config path exists or generate one with scripts/gen_config.py"',
+            path,
+        )
         raise FileNotFoundError(f"Config file not found: {path}")
     raw = path.read_text(encoding="utf-8")
-    if path.suffix.lower() == ".json":
-        parsed = json.loads(raw) if raw.strip() else {}
-    else:
-        parsed = yaml.safe_load(raw)
-    if parsed is None:
+    try:
+        if path.suffix.lower() == ".json":
+            parsed = json.loads(raw) if raw.strip() else {}
+        else:
+            parsed = yaml.safe_load(raw)
+    except (json.JSONDecodeError, yaml.YAMLError) as exc:
+        logger.error(
+            "boundary=config.loader event=config_parse_failed path=%s error=%s "
+            'hint="Fix YAML/JSON syntax errors in the config file"',
+            path,
+            exc,
+        )
+        raise
+    if parsed is None or (path.suffix.lower() == ".json" and not raw.strip()):
+        logger.warning(
+            "boundary=config.loader event=empty_config_fallback path=%s "
+            'hint="Populate required config keys such as repo_name"',
+            path,
+        )
         return {}
     if not isinstance(parsed, dict):
+        logger.error(
+            "boundary=config.loader event=config_root_not_mapping path=%s got_type=%s "
+            'hint="Config root must be a YAML/JSON object mapping keys to values"',
+            path,
+            type(parsed).__name__,
+        )
         raise TypeError(f"Config root must be a mapping in {path}, got {type(parsed).__name__}.")
     return copy.deepcopy(parsed)
 
@@ -110,7 +142,17 @@ def load_config(
     cfg = default_config()
     if config_path is not None:
         cfg = _merge_mapping(cfg, load_config_file(config_path))
+    else:
+        logger.info(
+            "boundary=config.loader event=defaults_only "
+            'hint="Pass config_path to override bundled default configuration"'
+        )
     if overrides:
         filtered = {k: v for k, v in overrides.items() if v is not None}
+        if filtered:
+            logger.info(
+                "boundary=config.loader event=overrides_applied keys=%s",
+                ",".join(sorted(filtered)),
+            )
         cfg = _merge_mapping(cfg, filtered)
     return cfg

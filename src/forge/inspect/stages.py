@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 import shlex
 from collections.abc import Mapping, Sequence
@@ -7,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 
+logger = logging.getLogger(__name__)
 _STAGE_KINDS = frozenset({"submodule", "executable"})
 _STAGE_NAME_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SAFE_ABS_PATH_RX = re.compile(r"^/[A-Za-z0-9._/\-]+$")
@@ -16,6 +18,12 @@ DEFAULT_MARKER_DIR = "/var/lib/forge/markers"
 def _validate_abs_prefix(path: str, label: str) -> str:
     p = path.strip().rstrip("/")
     if not p or not _SAFE_ABS_PATH_RX.match(p) or ".." in p.split("/"):
+        logger.error(
+            "boundary=inspect.stages event=unsafe_prefix label=%s path=%r "
+            'hint="Use an absolute POSIX path without .. traversal"',
+            label,
+            path,
+        )
         raise ValueError(f"Unsafe {label}: {path!r}")
     return p
 
@@ -23,9 +31,15 @@ def _validate_abs_prefix(path: str, label: str) -> str:
 def _validate_cwd(cwd: str) -> str:
     raw = cwd.strip()
     if not raw:
+        logger.error("boundary=inspect.stages event=empty_cwd")
         raise ValueError("BuildStage.cwd must not be empty.")
     posix = PurePosixPath(raw.replace("\\", "/"))
     if ".." in posix.parts:
+        logger.error(
+            "boundary=inspect.stages event=unsafe_cwd cwd=%r "
+            'hint="Remove .. segments from stage cwd"',
+            cwd,
+        )
         raise ValueError(f"BuildStage.cwd must not contain '..': {cwd!r}")
     return posix.as_posix()
 
@@ -59,6 +73,10 @@ class BuildEnv:
     def __post_init__(self) -> None:
         self.prefixes = [_validate_abs_prefix(p, "BuildEnv prefix") for p in _dedupe(self.prefixes)]
         if not self.prefixes:
+            logger.warning(
+                "boundary=inspect.stages event=build_env_default_prefix fallback=/usr/local "
+                'hint="Set explicit build_env.prefixes if installing to a custom prefix"'
+            )
             self.prefixes = ["/usr/local"]
         self.extra_path = _dedupe(self.extra_path)
         self.extra_cppflags = _dedupe(self.extra_cppflags)
@@ -160,10 +178,17 @@ class BuildStage:
 
     def __post_init__(self) -> None:
         if self.kind not in _STAGE_KINDS:
+            logger.error(
+                "boundary=inspect.stages event=invalid_stage_kind kind=%r allowed=%s",
+                self.kind,
+                sorted(_STAGE_KINDS),
+            )
             raise ValueError(f"Invalid BuildStage.kind: {self.kind!r} (expected {sorted(_STAGE_KINDS)})")
         if not isinstance(self.name, str) or not _STAGE_NAME_RX.match(self.name.strip()):
+            logger.error("boundary=inspect.stages event=invalid_stage_name name=%r", self.name)
             raise ValueError(f"Invalid BuildStage.name: {self.name!r}")
         if not isinstance(self.script, str) or not self.script.strip():
+            logger.error("boundary=inspect.stages event=empty_stage_script name=%r", self.name)
             raise ValueError("BuildStage.script must be a non-empty string.")
         self.name = self.name.strip()
         self.script = self.script.strip()
@@ -208,6 +233,11 @@ def order_stages(stages: Sequence[BuildStage]) -> list[BuildStage]:
     by_name: dict[str, int] = {}
     for idx, st in enumerate(stages):
         if st.name in by_name:
+            logger.error(
+                "boundary=inspect.stages event=duplicate_stage_name name=%r "
+                'hint="Give each build stage a unique name"',
+                st.name,
+            )
             raise ValueError(f"Duplicate stage name: {st.name!r}")
         by_name[st.name] = idx
 
@@ -216,8 +246,19 @@ def order_stages(stages: Sequence[BuildStage]) -> list[BuildStage]:
         deps: set[int] = set()
         for dep_name in st.depends_on:
             if dep_name not in by_name:
+                logger.error(
+                    "boundary=inspect.stages event=unknown_stage_dependency stage=%r dep=%r "
+                    'hint="Declare the dependency stage or fix depends_on spelling"',
+                    st.name,
+                    dep_name,
+                )
                 raise ValueError(f"Stage {st.name!r} depends on unknown stage {dep_name!r}.")
             if dep_name == st.name:
+                logger.error(
+                    "boundary=inspect.stages event=self_dependency stage=%r "
+                    'hint="Remove the stage name from its own depends_on list"',
+                    st.name,
+                )
                 raise ValueError(f"Stage {st.name!r} cannot depend on itself.")
             deps.add(by_name[dep_name])
         prereqs[idx] = deps
@@ -229,6 +270,11 @@ def order_stages(stages: Sequence[BuildStage]) -> list[BuildStage]:
         ready = [i for i in remaining if not (prereqs[i] & rem_set)]
         if not ready:
             cyc = ", ".join(stages[i].name for i in remaining)
+            logger.error(
+                "boundary=inspect.stages event=cyclic_stage_dependency stages=%s "
+                'hint="Break the depends_on cycle between build stages"',
+                cyc,
+            )
             raise ValueError(f"Cyclic stage dependency detected among: {cyc}")
         pick = ready[0]
         ordered.append(stages[pick])

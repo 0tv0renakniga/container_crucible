@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import re
 import shlex
 import shutil
@@ -9,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+
+logger = logging.getLogger(__name__)
 
 from forge.config.loader import (
     default_enable_crb,
@@ -105,6 +108,13 @@ class Prober:
 
         proj = detect_project(Path(self.repo))
         self.project = proj
+        if not cfg.get("build_cmd"):
+            logger.info(
+                "boundary=inspect.prober event=build_cmd_fallback repo=%s label=%s build_cmd=%r",
+                self.repo,
+                proj["label"],
+                proj["build"],
+            )
         self.build_cmd = cfg.get("build_cmd") or proj["build"]
         self.pyscan = scan_python(Path(self.repo))
         self.python = bool(cfg.get("python", proj["python"] or self.pyscan["files"] > 0))
@@ -168,6 +178,11 @@ class Prober:
                 self.build_env = b_env
             except (TypeError, ValueError) as exc:
                 self.stage_error = str(exc)
+                logger.error(
+                    "boundary=inspect.prober event=stage_config_error error=%s "
+                    'hint="Fix submodule_builds, executable_builds, or build_env in config.yaml"',
+                    exc,
+                )
         raw_extras = cfg.get("extra_python_projects") or ()
         self.venv_plan: VenvInstallPlan | None = None
         if raw_extras:
@@ -249,6 +264,13 @@ class Prober:
             ["podman", "run", "-d", "--name", self.cname, self.base, "sleep", "infinity"]
         )
         if rc:
+            logger.error(
+                "boundary=inspect.prober event=container_start_failed image=%s cname=%s rc=%d "
+                'hint="Verify podman works locally and base_image is accessible"',
+                self.base,
+                self.cname,
+                rc,
+            )
             return False
         self.write_support_files()
         self.io.stream(["podman", "exec", self.cname, "mkdir", "-p", "/app/repo"], echo=False)
@@ -266,6 +288,11 @@ class Prober:
         if self.python:
             self.io.say(f"Setting up Python {self.pyver} venv")
             if self.sh(self.script_python())[0]:
+                logger.warning(
+                    "boundary=inspect.prober event=python_setup_failed pyver=%s "
+                    'hint="Continuing without venv; inspect forge.log for dnf/venv errors"',
+                    self.pyver,
+                )
                 print("!! python setup failed; continuing without it", file=sys.stderr)
             else:
                 if self.pips:
@@ -280,6 +307,11 @@ class Prober:
         self.sh("dnf install -y --setopt=strict=0 " + " ".join(pkgs))
         _, out = self.sh("rpm -q " + " ".join(pkgs), echo=False)
         for m in re.finditer(r"package (\S+) is not installed", out):
+            logger.warning(
+                "boundary=inspect.prober event=dnf_pkg_unavailable pkg=%s "
+                'hint="Enable CRB/EPEL or add a source_builds recipe"',
+                m.group(1),
+            )
             print(f"!! '{m.group(1)}' unavailable in enabled repos; dropping it", file=sys.stderr)
             self.pkgs.remove(m.group(1))
 
@@ -295,6 +327,12 @@ class Prober:
             if n.endswith("-devel") and not re.search(r"mpich|openmpi|static|doc", n)
         ]
         pool = pref or names
+        if not pool:
+            logger.warning(
+                "boundary=inspect.prober event=dnf_provides_miss pattern=%s "
+                'hint="Specify the package manually or configure a source_builds recipe"',
+                pattern,
+            )
         return min(pool, key=len) if pool else None
 
     def add_dnf(self, name: str) -> bool:
@@ -306,10 +344,21 @@ class Prober:
             return True
         recipe = SOURCE_RECIPES.get(name)
         if recipe and not any(s["name"] == recipe["name"] for s in self.sources):
+            logger.warning(
+                "boundary=inspect.prober event=source_build_fallback pkg=%s recipe=%s",
+                name,
+                recipe["name"],
+            )
             self.io.say(f"'{name}' not in any repo -> building {recipe['name']} from source")
             if self.sh(recipe["script"])[0] == 0:
                 self.sources.append(dict(recipe))
                 return True
+        logger.warning(
+            "boundary=inspect.prober event=dnf_install_failed pkg=%s rc=%d "
+            'hint="Package unavailable via dnf and no source recipe succeeded"',
+            name,
+            rc,
+        )
         return False
 
     def add_pip(self, name: str) -> bool:
@@ -333,6 +382,11 @@ class Prober:
             f"{', '.join(sc['third_party']) or 'none'}"
         )
         if sc["py2_files"]:
+            logger.warning(
+                "boundary=inspect.prober event=py2_files_detected count=%d "
+                'hint="Port Python 2 syntax or exclude legacy files"',
+                sc["py2_files"],
+            )
             print(
                 f"!! {sc['py2_files']} file(s) don't parse as Python 3 (Python 2 code?)",
                 file=sys.stderr,
@@ -356,6 +410,11 @@ class Prober:
         self.unresolved = []
         for m in missing:
             if m in PY2_ONLY:
+                logger.warning(
+                    "boundary=inspect.prober event=py2_only_module module=%s "
+                    'hint="Python 2 stdlib module cannot be pip-installed; code needs porting"',
+                    m,
+                )
                 print(
                     f"!! '{m}' is a Python 2 stdlib module (code needs porting)",
                     file=sys.stderr,
@@ -378,6 +437,11 @@ class Prober:
             if name not in self.pips and not self.add_pip(name):
                 self.unresolved.append(m)
         if self.unresolved:
+            logger.warning(
+                "boundary=inspect.prober event=unresolved_python_modules modules=%s "
+                'hint="Check PyPI name mapping, local-only imports, or Python 2 code"',
+                ",".join(self.unresolved),
+            )
             print(
                 "!! could not resolve modules (local-only, py2-only or wrong PyPI name?): "
                 + ", ".join(self.unresolved),
@@ -435,6 +499,12 @@ class Prober:
         repo_path = Path(self.repo).resolve()
         work_path = self.work_dir.resolve()
         if repo_path == work_path or repo_path in work_path.parents:
+            logger.error(
+                "boundary=inspect.prober event=invalid_work_dir work_dir=%s repo=%s "
+                'hint="Choose a work_dir outside the target repository"',
+                work_path,
+                repo_path,
+            )
             raise ValueError(
                 f"work_dir ({work_path}) cannot be identical to or inside repo ({repo_path})."
             )
@@ -491,6 +561,10 @@ class Prober:
             for conflict in self.venv_plan.conflicts:
                 self.io.say(f"{conflict.severity.upper()} ({conflict.package}): {conflict.reason}")
             if not self.venv_plan.ok:
+                logger.error(
+                    "boundary=inspect.prober event=venv_plan_conflict "
+                    'hint="Align conflicting constraints in pip_constraints and extra_python_projects"'
+                )
                 print(
                     "Multi-project venv plan has conflicting constraints; aborting.",
                     file=sys.stderr,
@@ -509,6 +583,11 @@ class Prober:
                 break
             fixes = [f for f in diagnose(out, self.pyver) if f not in self.tried]
             if not fixes:
+                logger.warning(
+                    "boundary=inspect.prober event=no_fix_inferred attempt=%d "
+                    'hint="Inspect forge.log and add missing dependencies/build_cmd manually"',
+                    attempt,
+                )
                 self.io.say("Build failed and no new fix could be inferred.")
                 break
             progress = False
@@ -518,13 +597,29 @@ class Prober:
                 progress |= self.apply(kind, arg)
             self.save_config()
             if not progress:
+                logger.warning(
+                    "boundary=inspect.prober event=no_fix_progress attempt=%d "
+                    'hint="Proposed fixes failed to install; inspect forge.log"',
+                    attempt,
+                )
                 self.io.say("None of the proposed fixes could be applied.")
                 break
         else:
+            logger.error(
+                "boundary=inspect.prober event=max_loops_exhausted max_loops=%d "
+                'hint="Increase max_loops or pin failing dependencies in config.yaml"',
+                self.max_loops,
+            )
             self.io.say(f"Reached max_loops ({self.max_loops}).")
 
         self.save_config()
         if not ok:
+            logger.error(
+                "boundary=inspect.prober event=build_failed cname=%s log_file=%s "
+                'hint="Inspect container and forge.log, then update config.yaml and re-run"',
+                self.cname,
+                self.log_file,
+            )
             print(
                 f"\nFAILED. Full log: {self.log_file}\nInspect the container with:\n"
                 f"  podman exec -it {self.cname} bash -l\n"
@@ -539,16 +634,30 @@ class Prober:
             self.io.stream(["podman", "rm", "-f", self.cname], echo=False)
         if self.args.verify:
             self.io.say("Verifying with a clean podman build + run")
-            if self.io.stream(
+            build_rc, _ = self.io.stream(
                 ["podman", "build", "-f", str(self.containerfile), "-t", self.image, str(self.work_dir)]
-            )[0]:
+            )
+            if build_rc:
+                logger.error(
+                    "boundary=inspect.prober event=verify_failed step=podman_build rc=%d image=%s "
+                    'hint="Inspect forge.log for Containerfile build errors"',
+                    build_rc,
+                    self.image,
+                )
                 return 1
             run_cmd = build_verify_run_cmd(
                 self.image,
                 read_only=self.verify_read_only,
                 drop_caps=bool(self.hardening and self.hardening.drop_caps),
             )
-            if self.io.stream(run_cmd)[0]:
+            run_rc, _ = self.io.stream(run_cmd)
+            if run_rc:
+                logger.error(
+                    "boundary=inspect.prober event=verify_failed step=podman_run rc=%d image=%s "
+                    'hint="Inspect forge.log and verify runtime_user/read_only permissions"',
+                    run_rc,
+                    self.image,
+                )
                 return 1
         else:
             print(

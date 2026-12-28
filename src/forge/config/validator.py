@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -7,6 +8,8 @@ from typing import Any
 
 from forge.config.loader import load_packages_data
 from forge.inspect.stages import DEFAULT_MARKER_DIR, BuildStage, order_stages
+
+logger = logging.getLogger(__name__)
 
 _KNOWN_KEYS = frozenset(
     {
@@ -89,7 +92,13 @@ def validate_config(
     """Validate config schema types, required keys, ``repo_name``, and ``source_builds``."""
     result = ValidationResult()
     if not isinstance(cfg, dict):
-        result.errors.append(f"Config must be a mapping, got {type(cfg).__name__}.")
+        msg = f"Config must be a mapping, got {type(cfg).__name__}."
+        result.errors.append(msg)
+        logger.error(
+            "boundary=config.validator event=validation_error reason=%s "
+            'hint="Provide a YAML/JSON object mapping config keys to values"',
+            msg,
+        )
         return result
 
     for key in cfg:
@@ -104,8 +113,21 @@ def validate_config(
         repo_path = Path(repo_name)
         if not repo_path.is_absolute() and base_dir is not None:
             repo_path = Path(base_dir) / repo_path
+            logger.warning(
+                "boundary=config.validator event=relative_repo_name repo_name=%s base_dir=%s resolved=%s "
+                'hint="Use canonical absolute repo_name from scripts/gen_config.py"',
+                repo_name,
+                base_dir,
+                repo_path.resolve(),
+            )
         if not repo_path.is_dir():
             result.errors.append(f"'repo_name' directory not found: {repo_path}")
+            logger.error(
+                "boundary=config.validator event=repo_name_missing repo_name=%s resolved=%s "
+                'hint="Verify repo_name exists on disk or pass --skip-repo-check for offline checks"',
+                repo_name,
+                repo_path,
+            )
 
     # Optional non-empty strings
     for key in ("base_image", "image_name"):
@@ -356,4 +378,12 @@ def validate_config(
             except ValueError as exc:
                 result.errors.append(f"'{key}': {exc}")
 
+    for warn in result.warnings:
+        logger.warning("boundary=config.validator event=validation_warning message=%s", warn)
+    for err in result.errors:
+        logger.error(
+            "boundary=config.validator event=validation_error message=%s "
+            'hint="Fix schema error in config.yaml before running forge"',
+            err,
+        )
     return result

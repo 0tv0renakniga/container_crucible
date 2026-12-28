@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import re
 import sys
 from collections.abc import Sequence
@@ -16,7 +17,18 @@ from forge.config.loader import load_base_images, load_packages_data
 from forge.inspect.ci_runner import detect_test_signals
 from forge.inspect.detect import detect_project
 
+logger = logging.getLogger("forge.scripts.gen_config")
+
 _DATA_DIR = (Path(__file__).resolve().parent.parent / "src" / "forge" / "data").resolve()
+
+
+def _configure_stderr_logging() -> None:
+    forge_logger = logging.getLogger("forge")
+    if not forge_logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+        forge_logger.addHandler(handler)
+        forge_logger.setLevel(logging.WARNING)
 
 
 def _slug_image_name(repo_name: str) -> str:
@@ -34,13 +46,50 @@ def build_starter_config(
 ) -> tuple[dict[str, Any], list[str]]:
     """Inspect ``repo`` read-only and return ``(config_dict, yaml_hint_lines)``."""
     repo_path = Path(repo).resolve()
+    if str(repo) != str(repo_path):
+        logger.info(
+            "boundary=gen_config event=repo_path_resolved raw=%s resolved=%s",
+            repo,
+            repo_path,
+        )
     if not repo_path.is_dir():
+        logger.error(
+            "boundary=gen_config event=repo_missing raw=%s resolved=%s "
+            'hint="Verify --repo points to an existing local repository directory"',
+            repo,
+            repo_path,
+        )
         raise FileNotFoundError(f"Repository directory not found: {repo}")
 
     proj = detect_project(repo_path)
+    if proj["label"] == "unknown":
+        logger.warning(
+            "boundary=gen_config event=project_detection_unknown repo=%s "
+            'hint="Set build_cmd manually in the generated config.yaml"',
+            repo_path,
+        )
     signals = detect_test_signals(repo_path)
+    if not signals.suggested_cmd:
+        logger.warning(
+            "boundary=gen_config event=test_signal_missing repo=%s "
+            'hint="Set test_cmd manually if regression tests exist"',
+            repo_path,
+        )
     pkg_data = load_packages_data()
-    default_base = base_image or str(load_base_images()["default_base"])
+    if base_image:
+        default_base = base_image
+    else:
+        default_base = str(load_base_images()["default_base"])
+        logger.info(
+            "boundary=gen_config event=default_base_image_selected base_image=%s",
+            default_base,
+        )
+    if default_base.strip().endswith(":latest"):
+        logger.warning(
+            "boundary=gen_config event=floating_base_image base_image=%s "
+            'hint="Consider pinning base_image to an explicit version tag"',
+            default_base,
+        )
 
     cfg: dict[str, Any] = {
         "base_image": default_base,
@@ -102,8 +151,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    _configure_stderr_logging()
     args = build_parser().parse_args(argv)
     if args.max_loops < 1:
+        logger.error(
+            "boundary=gen_config event=invalid_arg arg=--max-loops value=%s "
+            'hint="Pass an integer >= 1"',
+            args.max_loops,
+        )
         print("--max-loops must be >= 1", file=sys.stderr)
         return 1
 
@@ -120,6 +175,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_loops=args.max_loops,
         )
     except (OSError, ValueError) as exc:
+        logger.error("boundary=gen_config event=build_failed repo=%s error=%s", args.repo, exc)
         print(str(exc), file=sys.stderr)
         return 1
 
@@ -132,10 +188,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.output is not None:
         out = args.output.resolve()
         if out == _DATA_DIR or _DATA_DIR in out.parents:
+            logger.error(
+                "boundary=gen_config event=data_dir_guardrail path=%s "
+                'hint="Choose --output outside src/forge/data/"',
+                out,
+            )
             print(f"Refusing to write inside bundled data directory: {out}", file=sys.stderr)
             return 1
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(rendered, encoding="utf-8")
+        logger.info("boundary=gen_config event=config_written path=%s format=%s", out, fmt)
     else:
         print(rendered, end="")
     return 0

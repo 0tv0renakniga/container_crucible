@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 import shlex
 import tomllib
@@ -10,6 +11,8 @@ from typing import Any
 
 from forge.inspect.diagnose import MODULE_TO_PIP
 from forge.write.versioning import normalize_constraints
+
+logger = logging.getLogger(__name__)
 
 _PKG_KEY_RX = re.compile(r"[<>=!~;\[\s]")
 _CLAUSE_RX = re.compile(r"^(==|!=|<=|>=|<|>)\s*(\d+(?:\.\d+)*)$")
@@ -102,10 +105,17 @@ class LocalPythonProject:
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
+            logger.error("boundary=inspect.venv_plan event=invalid_project_name name=%r", self.name)
             raise ValueError("LocalPythonProject.name must be a non-empty string.")
         if not isinstance(self.path, str) or not self.path.strip():
+            logger.error("boundary=inspect.venv_plan event=invalid_project_path path=%r", self.path)
             raise ValueError("LocalPythonProject.path must be a non-empty string.")
         if self.order is not None and (isinstance(self.order, bool) or not isinstance(self.order, int)):
+            logger.error(
+                "boundary=inspect.venv_plan event=invalid_project_order name=%r order=%r",
+                self.name,
+                self.order,
+            )
             raise ValueError("LocalPythonProject.order must be an integer or None.")
         self.name = self.name.strip()
         self.path = self.path.strip()
@@ -157,7 +167,13 @@ def read_local_pyproject_meta(repo: Path) -> tuple[list[str], list[str]]:
         return [], []
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        logger.warning(
+            "boundary=inspect.venv_plan event=pyproject_read_failed path=%s error=%s "
+            'hint="Fix pyproject.toml syntax so dependencies can be statically inspected"',
+            path,
+            exc,
+        )
         return [], []
     deps: list[str] = []
     build_reqs: list[str] = []
@@ -226,6 +242,12 @@ def order_local_projects(
                     warnings.append(
                         f"Explicit order places '{proj.name}' before its dependency '{base[j].name}'."
                     )
+                    logger.warning(
+                        "boundary=inspect.venv_plan event=order_inversion project=%s dependency=%s "
+                        'hint="Adjust explicit order fields so dependencies install first"',
+                        proj.name,
+                        base[j].name,
+                    )
                     continue
                 prereqs[i].add(j)
 
@@ -237,6 +259,11 @@ def order_local_projects(
             cycle_names = ", ".join(base[i].name for i in remaining)
             warnings.append(
                 f"Cyclic local dependency detected among: {cycle_names}; falling back to input order."
+            )
+            logger.warning(
+                "boundary=inspect.venv_plan event=dependency_cycle_fallback projects=%s "
+                'hint="Break the circular dependency or specify explicit order values"',
+                cycle_names,
             )
             ordered_idx.extend(remaining)
             break
@@ -280,6 +307,12 @@ def detect_dependency_conflicts(
             continue
         reason = _bound_conflict_reason(clauses)  # type: ignore[arg-type]
         if reason:
+            logger.error(
+                "boundary=inspect.venv_plan event=dependency_conflict package=%s reason=%s "
+                'hint="Align conflicting bounds in pip_constraints and project dependencies"',
+                pkg_key,
+                reason,
+            )
             conflicts.append(
                 DependencyConflict(
                     package=pkg_key,
@@ -295,6 +328,14 @@ def detect_dependency_conflicts(
             for req in proj.build_requires:
                 req_key = normalize_pkg_key(req)
                 if req_key and req_key not in available:
+                    logger.warning(
+                        "boundary=inspect.venv_plan event=missing_build_isolation_dep "
+                        "project=%s package=%s req=%s "
+                        'hint="Add build dependency to pip_packages before --no-build-isolation"',
+                        proj.name,
+                        req_key,
+                        req,
+                    )
                     conflicts.append(
                         DependencyConflict(
                             package=req_key,
